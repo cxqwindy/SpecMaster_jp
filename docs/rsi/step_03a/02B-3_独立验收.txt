@@ -1,0 +1,48 @@
+This copy records the independent acceptance of step 02B-3.
+The two report-wording corrections are restated by audit_addendum.json.
+The frozen samples, ownership, and split_audit are not rewritten.
+The original file under RSI_DOC/03A is unchanged.
+
+第 02B-3 步独立验收
+日期：2026-11-28（Asia/Shanghai）
+
+结论：数据冻结验收通过，附两项非阻断报告口径补正。可以进入 03A；不需要重新抽样、重建开发集或改变逻辑数据哈希。
+
+权威目录：/fs_mol/cxq/SpecMaster_jp/rsi_runs/step_02b3_20261126T230922+0800
+SpecMaster：d297e8be0eaa4254d76e8937bb4318936f95d7a8，rsi/step-02b3-dev-datasets；个人 origin 同名分支已独立 ls-remote 核对。
+Open-AgentRL：8285ddfdabd210815086c577600b7fe038dcb6bd。
+LLaMA-Factory：cabe59a343c89e343dd731798ea21f6fdf9989ca。
+逻辑数据 SHA-256：8b541261d30933cddad1a06ef78d3855df648b37cfca97f90c708c0622897be1
+
+一、实际独立检查
+
+复核主机 di-20260827193141-dvmw4，区别于构建交接里的 t-20261102113255-f7vhv-worker-0。没有覆盖原构建目录的 prepared_pending_independent_review 标志。
+SpecMaster 57 项测试独立重跑通过，pytest 报 30.06 秒，包装命令耗时 36.21 秒，退出码 0。原有 Open-AgentRL 139 项没有在本轮重跑，不混入通过数。18 个 Open-AgentRL 源文件和 LLaMA-Factory 两处本地修改，前后哈希均与既有保护基准一致；本步五个提交文件与 Git 内容一致。
+
+重新流式读取 817,296,028 字节资格索引，完整哈希匹配；future-train / valid / 原始 test 合格数为 916,419 / 48,234 / 104,695。独立重新生成归属排序，valid 两侧各 24,117 个结构，完整归属内容和集合哈希一致。
+直接读取 48,234 条原始 valid LMDB 记录，核对原始/声明结构身份，并用 RDKit 重新计算全部分子式与 Morgan 指纹，48,234 个缓存指纹全部相符。
+独立重新抽取两侧各 500 个来源组，并对 1,000 组全量重选同式、最近邻及随机负例；最近邻使用 RDKit C++ BulkTanimotoSimilarity，与生成器的整数位运算实现交叉验证，全部相符。可构造来源为 search 11,960 / gate 12,180。
+
+逐条核对全部 4,000 条任务与原始 LMDB、manifest、gold、input sidecar、供体定位、record_id、全局 pair_id 和映射。正负标签由结构身份独立复算；每组四个不同候选共享物理谱输入。保留峰值精度/J/类别/积分/范围、未知频率核及原始 presence；模型任务仅有七个允许物理字段。
+使用冻结 evaluator 的 prepare_dataset/check_gold_sidecar 验证 schema/content hash；未执行任何模型评分。
+
+search-dev：500 GT、2,000 条、500 正/1,500 负；三类负例各 500。双核/仅碳/仅氢为 374/66/60；候选与来源结构并集 1,907。
+gate-dev：500 GT、2,000 条、500 正/1,500 负；三类负例各 500。双核/仅碳/仅氢为 369/70/61；结构并集 1,926。
+跨 split 的 GT、候选/来源并集、原始和投影谱交集均为 0；各 split 与已知暴露索引、future-train、原始 test 预留、test_2000 GT/候选结构交集均为 0。
+
+两次构建与权威目录 rebuild_check 的每侧七个数据文件逐个重算 SHA-256，共十四个文件全部一致。实际文件、归属和代码版本重新绑定 logical_parts 后，逻辑哈希与上述值一致。复核者没有再次运行整套构建器；这里的复现依据是独立全量选择复算及已有产物逐文件哈希核对。
+
+二、非阻断报告补正
+
+RPT1：报告的来源骨架交集 37 包含一个 None。非空可计算骨架交集为 36；候选/来源并集口径原 172，非空为 171。search 来源 None 10、候选并集 None 42；gate 分别 7、39。search 候选并集有 2 个 RDKit scaffold 计算失败，其余空骨架主要为无环结构；必须区分空值与失败。所有有效结构保留，这不是 scaffold split。
+RPT2：split_statistics 的 raw_spectrum_hashes 实际使用 spectrum_norm_hash。独立按真正 raw、normalized、shift 指纹重算，跨集合交集均为 0，每侧 raw/norm 独立谱图均 500；投影谱交集亦为 0。名称与定义需在新 audit_addendum 中分开说明。
+
+这两项只影响报告解释，不改变标签、抽样、隔离和冻结文件。03A 先补充审计报告；旧文件只读，原始哈希保持不变。
+
+三、可推进的范围
+
+下一步为 Cursor_第03A步_A0资产锁定与基线接线.txt：锁定 v6.1 四工具 A0 的真实资产及 prompt、打通运行身份与严格 evaluator、做 CPU 入口测试。现有默认五工具 prompt 和 v6.4 部署配置不直接继承为 A0。
+本轮没有加载模型、调用预测器/教师、采样、训练或重评 test_2000，没有产生新的 C0–C6 性能结论。尚待确定的预算、覆盖门槛、正式统计判据和 gate 使用规则保持 pending，自动晋级继续关闭。
+
+完整机器证据：第02B-3步_独立验收证据.json
+最新研究计划：RSI_整体接入计划_v2.txt

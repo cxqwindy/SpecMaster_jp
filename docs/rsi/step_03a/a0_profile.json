@@ -1,0 +1,51 @@
+{
+  "accuracy_claim": null,
+  "c0_definition": "A0 four-tool agent with autonomous tool calls and Router OFF. Not a tool-free LLM.",
+  "checkpoint_generation_config_disagrees_with_code_default": true,
+  "generation": {
+    "do_sample": false,
+    "max_new_tokens": 1024,
+    "max_turns": 6,
+    "repetition_penalty": 1.05,
+    "sampling_status": "code_default_not_proven_to_be_historical_eval",
+    "turn_accounting": "max_turns counts assistant generations. A tool call uses one turn and does not end the episode. The final answer, when it is produced, uses one of those turns. The prepared entry does not raise this budget."
+  },
+  "prepared_sampling": "standalone code defaults, not the checkpoint generation_config.json",
+  "production_default_unchanged": true,
+  "profile": "a0_v61_four_tool",
+  "prompt_diff": {
+    "current_default_tool_names": [
+      "count_atoms",
+      "spectral_match",
+      "check_substructure",
+      "functional_group_scan",
+      "peak_assignment"
+    ],
+    "current_five_tool_system_sha256": "9c1d35cc954991d68f29745388887350dd50627fc23eda18ddcf16ae7bc7ac26",
+    "historical_system_chars": 2137,
+    "historical_system_sha256": "37b96c515b55c34b2ed8671816147ca3689fc43d661c1dfdb996348d3aeb5d2e",
+    "historical_system_status": "verified",
+    "historical_tool_names": [
+      "count_atoms",
+      "spectral_match",
+      "check_substructure",
+      "functional_group_scan"
+    ],
+    "historical_tools_inner_status": "verified",
+    "historical_tools_wrapper_status": "inferred",
+    "reason": "The v6.1 training file has one system string and one four-tool schema. That text does not document peak_assignment, the 0.90 similarity rule, or the later citation and strongest-negative rules. The current production prompt and TOOL_SCHEMAS do. The A0 profile shows the historical four-tool text and schemas. The production five-tool default is unchanged. This step does not tune the prompt, thresholds, tool methods, stopping policy, or weights. The Hugging Face rendering of those schemas is not proven byte-identical to the LLaMA-Factory qwen ToolFormatter.",
+    "rendered_chat_template_status": "not_proven_identical",
+    "texts_equal": false
+  },
+  "role": "prepared_c0_path",
+  "router_enabled": false,
+  "system_prompt_sha256": "37b96c515b55c34b2ed8671816147ca3689fc43d661c1dfdb996348d3aeb5d2e",
+  "system_prompt_status": "verified",
+  "tool_names": [
+    "count_atoms",
+    "spectral_match",
+    "check_substructure",
+    "functional_group_scan"
+  ],
+  "tool_schema_status": "inner objects verified against the v6.1 training file; OpenAI wrapper inferred"
+}
