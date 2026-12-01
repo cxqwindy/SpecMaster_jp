@@ -47,14 +47,16 @@ SHANGHAI = timezone(timedelta(hours=8))
 
 
 OLD_03A = PROFILE_REPO / "rsi_runs" / "step_03a_20261130T212759+0800"
+PREVIOUS_FIX = PROFILE_REPO / "rsi_runs" / "step_03a_fix_20261201T112715+0800"
 
 
 def _guard(directory: Path) -> Path:
     resolved = directory.resolve()
     frozen = FROZEN_DIR.resolve()
-    old = OLD_03A.resolve()
-    if resolved == frozen or frozen in resolved.parents or resolved == old or old in resolved.parents:
-        raise SystemExit("refusing to write inside a frozen or previous 03A directory")
+    protected = [frozen, OLD_03A.resolve(), PREVIOUS_FIX.resolve()]
+    for blocked in protected:
+        if resolved == blocked or blocked in resolved.parents:
+            raise SystemExit("refusing to write inside a frozen or previous 03A directory")
     return directory
 
 
@@ -267,6 +269,173 @@ def _fix_prepare(args: argparse.Namespace) -> int:
     return 0 if status == "prepared_pending_independent_review" else 2
 
 
+def _directed_ok(f1: list[dict], f2: dict, f3: dict) -> bool:
+    integrity = {
+        "create_task_input": "tool_create",
+        "create_profile": "tool_create",
+        "execute_task_input": "tool_execute",
+        "execute_profile": "tool_execute",
+        "generate_profile": "model_generate",
+    }
+    by_name = {item["name"]: item for item in f1}
+    for name, stage in integrity.items():
+        case = by_name[name]
+        if case["predictions_written"] or case["predictions_file_exists"] or case["score_published"]:
+            return False
+        if case["failure_stage"] != stage or case["fail_reason"] is not None or case["record_id"] != "rec-0":
+            return False
+    unknown = by_name["execute_value_error"]
+    if unknown["predictions_written"] or unknown["fail_reason"] != "unclassified" or unknown["classified"] is not False:
+        return False
+    bad = {item["name"] for item in f2["rows"]}
+    if bad != {"true_then_zero", "same_value_pair_id", "duplicate_task_field", "duplicate_physical_field"}:
+        return False
+    if any(item["predictions_written"] or item["score_published"] for item in f2["rows"]):
+        return False
+    if f2["legal_alias_evaluate_exit"] != 0 or f2["legal_line_evaluate_exit"] != 0:
+        return False
+    if f2["shard_duplicate_rows"] or f2["shard_legal_pair_ids"] != [0, 2]:
+        return False
+    statuses = {item["name"]: item for item in f3["cases"]}
+    if statuses["legal"]["status"] != "success" or statuses["nan"]["status"] != "invalid_format":
+        return False
+    if statuses["nan"]["cache_only_ready"] or not statuses["nan"]["refused_before_inference"]:
+        return False
+    runtime = f3["runtime"]
+    return (
+        runtime["legal"]["similarity"] == 1.0
+        and runtime["empty_object"]["raised"] == "TypeError"
+        and runtime["string"]["raised"] == "ValueError"
+        and runtime["nan"]["similarity"] == 0.0
+        and runtime["nan"]["ok"] is True
+        and f3["network_requests"] == 0
+    )
+
+
+def _fix2_prepare(args: argparse.Namespace) -> int:
+    if args.out:
+        directory = _guard(Path(args.out))
+    else:
+        stamp = datetime.now(SHANGHAI).strftime("%Y%m%dT%H%M%S%z")
+        directory = _guard(PROFILE_REPO / "rsi_runs" / f"step_03a_fix2_{stamp}")
+    directory.mkdir(parents=True, exist_ok=True)
+    from step_03a_execute import duplicate_json_cases, integrity_and_unknown_cases
+    from step_03a_predictor import peak_contract_cases
+
+    before = preservation_report()
+    weights = cite_locked_weights()
+    binding = preflight()
+    coverage = audit_frozen_cache(FROZEN_DIR)
+    dependencies = runtime_dependency_manifest()
+    fixture = directory / "synthetic_fixture"
+    dry = dry_run(fixture)
+    ready = readiness(fixture)
+    f1 = integrity_and_unknown_cases(directory / "f1")
+    f2 = duplicate_json_cases(directory / "f2")
+    f3 = peak_contract_cases()
+    after = preservation_report()
+    cache_complete = all(
+        item["row_counts"].get("success") == item["rows"] and item["rows"] > 0
+        for item in coverage["splits"].values()
+    )
+    flags = readiness_flags(
+        asset_lock_ok=weights["status"] == "cited_from_independent_review",
+        data_integrity_ok=bool(binding["ok"]),
+        synthetic_contract_ok=dry["exit"] == 0 and ready["ok"],
+        cache_complete=cache_complete,
+        strategy_selected=False,
+        backend_bound=False,
+    )
+    example = coverage.get("missing_cache_runtime_example") or {}
+    runtime = example.get("runtime") or {}
+    network_requests = coverage["network_requests"] + runtime.get("network_requests", 0) + f3["network_requests"]
+    directed_ok = _directed_ok(f1, f2, f3)
+    search_success = coverage["splits"]["search-dev"]["row_counts"].get("success")
+    gate_success = coverage["splits"]["gate-dev"]["row_counts"].get("success")
+    dump_json(directory / "predictor_readiness.json", {
+        **coverage,
+        **flags,
+        "peak_contract_cases": f3,
+        "valid_hit_rows": {"search-dev": search_success, "gate-dev": gate_success},
+        "valid_hits_still_match_review": coverage["matches_independent_review_counts"],
+        "similarity_zero_on_miss_is_measured_low_similarity": False,
+        "selected_formal_predictor_policy": None,
+        "network_requests": network_requests,
+        "weight_hashes_recomputed_this_round": False,
+    })
+    dump_json(directory / "before_after_repro.json", {
+        "before": {
+            "f1": "TaskInputError, ProfileRejected, and an unknown ValueError were swallowed inside run_agent and published as classified rows.",
+            "f2": "json.loads kept the last duplicate key, so a raw pair_id true followed by pair_id 0 became a legal row.",
+            "f3": "A non-empty peak list with ok true was classified success without checking that each consumed value is a finite non-bool number.",
+        },
+        "f1": f1,
+        "f2": f2,
+        "f3": f3,
+    })
+    dump_json(directory / "runtime_dependency_manifest.json", dependencies)
+    dump_json(directory / "source_manifest.json", source_manifest())
+    dump_json(directory / "worktree_preservation.json", {"before": before, "after": after})
+    dump_json(directory / "03B_run_plan.json", run_plan({
+        "selection": {"selected_load_path": weights["selected_load_path"]},
+        "files": [{"name": item["name"], "root": {"sha256": item["sha256"]}} for item in weights["files"]],
+    }))
+    dump_json(directory / "data_binding_report.json", binding)
+    if args.pytest_log:
+        (directory / "pytest.txt").write_text(Path(args.pytest_log).read_text(encoding="utf-8"), encoding="utf-8")
+    status = (
+        "prepared_pending_independent_review"
+        if flags["asset_lock_ok"]
+        and flags["data_integrity_ok"]
+        and flags["synthetic_contract_ok"]
+        and flags["real_inference_ready"] is False
+        and directed_ok
+        and network_requests == 0
+        and before["mismatch_count"] == 0
+        and after["mismatch_count"] == 0
+        else "incomplete_with_repair_details"
+    )
+    dump_json(directory / "handoff.json", handoff_body(
+        status=status,
+        directory=directory,
+        extra={
+            "repair": "03A-F1 F2 F3",
+            "real_inference_ready": False,
+            "real_inference_ready_reasons": flags["real_inference_ready_reasons"],
+            "asset_lock_ok": flags["asset_lock_ok"],
+            "data_integrity_ok": flags["data_integrity_ok"],
+            "synthetic_contract_ok": flags["synthetic_contract_ok"],
+            "directed_f1_f2_f3_ok": directed_ok,
+            "valid_hit_rows": {"search-dev": search_success, "gate-dev": gate_success},
+            "valid_hits_still_match_review": coverage["matches_independent_review_counts"],
+            "weight_hashes_recomputed_this_round": False,
+            "full_weight_byte_hashes": "cited from the previous independent review; not recomputed this round",
+            "network_prediction_requests": network_requests,
+            "model_loaded": False,
+            "predictor_called": False,
+            "development_set_scored": False,
+            "parent_commits": {
+                "specmaster": "162cbfebb82f5f13fc06959485fd2f6b42010826",
+                "open_agentrl": "36a1fd08bae2253db52c53f3f2ba81769506d19b",
+                "llama_factory_readonly": "cabe59a343c89e343dd731798ea21f6fdf9989ca",
+            },
+            "commits": "filled after the source commit",
+            "pending": [
+                "GPU assignment",
+                "per-item and job time budget",
+                "smoke-sample size N",
+                "predictor/cache strategy and preparation cost",
+                "independent acceptance of this repair",
+            ],
+        },
+    ))
+    print(
+        f"status={status} dir={directory} real_inference_ready={flags['real_inference_ready']} "
+        f"search_success={search_success} gate_success={gate_success}"
+    )
+    return 0 if status == "prepared_pending_independent_review" else 2
+
+
 def _prepare(args: argparse.Namespace) -> int:
     directory = _out(args.out)
     directory.mkdir(parents=True, exist_ok=True)
@@ -375,6 +544,13 @@ def build_parser() -> argparse.ArgumentParser:
     fix_parser.add_argument("--out", default=None)
     fix_parser.add_argument("--pytest-log", default=None)
     fix_parser.set_defaults(func=_fix_prepare)
+    fix2_parser = sub.add_parser(
+        "fix2-prepare",
+        help="CPU. Second 03A repair reports. Does not load a model or score development data.",
+    )
+    fix2_parser.add_argument("--out", default=None)
+    fix2_parser.add_argument("--pytest-log", default=None)
+    fix2_parser.set_defaults(func=_fix2_prepare)
     return parser
 
 

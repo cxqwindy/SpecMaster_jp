@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import sys
 from collections import Counter
 from pathlib import Path
@@ -140,14 +141,51 @@ def lookup_cached_prediction(
     return None, "missing"
 
 
+def finite_shift(value: Any) -> bool:
+    """A shift the runtime passes to float() without changing its meaning.
+
+    Booleans are rejected even though bool is a subclass of int. NaN and
+    infinity are rejected. Strings and objects are not coerced.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return isinstance(value, int) or math.isfinite(value)
+
+
+def _peak_list_state(value: Any, *, observed: bool) -> str:
+    """Classify one nucleus the way spectral_match consumes it.
+
+    Missing or an empty list is a gap only when that nucleus was observed.
+    A non-empty list is validated even when the nucleus was not observed,
+    because a bad element would be read if that list is later paired with
+    observations. One bad element rejects the list; bad peaks are not dropped.
+    """
+    if value is None:
+        return "gap" if observed else "empty"
+    if not isinstance(value, list):
+        return "invalid"
+    if not value:
+        return "gap" if observed else "empty"
+    if all(finite_shift(item) for item in value):
+        return "ok"
+    return "invalid"
+
+
 def classify_prediction(prediction: Any, task: Mapping[str, Any]) -> str:
     if prediction is None:
         return "missing"
-    if not isinstance(prediction, dict) or prediction.get("ok") is not True:
+    if not isinstance(prediction, dict):
+        return "invalid_format"
+    ok = prediction.get("ok")
+    if ok is False:
         return "ok_false"
-    needs_carbon = bool(task.get("c_nmr_peaks"))
-    needs_hydrogen = bool(task.get("h_nmr_peaks"))
-    if (needs_carbon and not prediction.get("c_peaks")) or (needs_hydrogen and not prediction.get("h_peaks")):
+    if ok is not True:
+        return "invalid_format"
+    carbon = _peak_list_state(prediction.get("c_peaks"), observed=bool(task.get("c_nmr_peaks")))
+    hydrogen = _peak_list_state(prediction.get("h_peaks"), observed=bool(task.get("h_nmr_peaks")))
+    if carbon == "invalid" or hydrogen == "invalid":
+        return "invalid_format"
+    if carbon == "gap" or hydrogen == "gap":
         return "nucleus_gap"
     return "success"
 
@@ -241,6 +279,67 @@ def online_on_miss(
         "params": params,
         "network_requests": 0,
         "stub_calls": 1,
+    }
+
+
+def _observed_task() -> dict[str, Any]:
+    return {
+        "candidate_smiles": "CCO",
+        "c_nmr_peaks": [{"delta (ppm)": 57.8}],
+        "h_nmr_peaks": [],
+        "nmr_solvent": "CDCl3",
+        "nmr_frequency": "400 MHz",
+        "nmr_frequency_nucleus": "1H",
+        "experimental_total_nH": 0,
+    }
+
+
+def peak_contract_cases() -> dict[str, Any]:
+    """Synthetic cache values checked with the same rule cache_only uses."""
+    task = _observed_task()
+    samples = [
+        ("empty_object", {"ok": True, "c_peaks": [{}], "h_peaks": []}),
+        ("string", {"ok": True, "c_peaks": ["bad"], "h_peaks": []}),
+        ("nan", {"ok": True, "c_peaks": [float("nan")], "h_peaks": []}),
+        ("infinity", {"ok": True, "c_peaks": [float("inf")], "h_peaks": []}),
+        ("bool", {"ok": True, "c_peaks": [True], "h_peaks": []}),
+        ("wrong_container", {"ok": True, "c_peaks": {"ppm": 57.8}, "h_peaks": []}),
+        ("required_empty", {"ok": True, "c_peaks": [], "h_peaks": []}),
+        ("other_nucleus_bad", {"ok": True, "c_peaks": [57.8], "h_peaks": [{}]}),
+        ("legal", {"ok": True, "c_peaks": [57.8], "h_peaks": []}),
+        ("zero_negative_duplicate", {"ok": True, "c_peaks": [0, -1.5, -1.5], "h_peaks": []}),
+        ("unobserved_missing", {"ok": True, "c_peaks": [57.8]}),
+        ("ok_false", {"ok": False, "c_peaks": [57.8], "h_peaks": []}),
+    ]
+    cases = []
+    for name, prediction in samples:
+        status = classify_prediction(prediction, task)
+        decision = cache_only_decision([status])
+        cases.append({
+            "name": name,
+            "status": status,
+            "cache_only_ready": decision["ready"],
+            "refused_before_inference": decision["refused_before_inference"],
+            "network_requests": decision["network_requests"],
+        })
+    runtime = {}
+    for name, peaks in (
+        ("legal", [57.8]),
+        ("empty_object", [{}]),
+        ("string", ["bad"]),
+        ("nan", [float("nan")]),
+    ):
+        try:
+            observed = spectral_match_without_prediction(task, {"CCO": {"ok": True, "c_peaks": peaks, "h_peaks": []}})
+            runtime[name] = {"raised": None, "similarity": observed["similarity"], "ok": observed["ok"], "network_requests": observed["network_requests"]}
+        except Exception as exc:
+            runtime[name] = {"raised": type(exc).__name__, "network_requests": 0}
+    return {
+        "task": {"candidate_smiles": "CCO", "c_observed": True, "h_observed": False},
+        "cases": cases,
+        "runtime": runtime,
+        "network_requests": 0,
+        "formal_strategy_selected": False,
     }
 
 
@@ -379,17 +478,21 @@ def readiness_flags(
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    from matching_evaluator import loads_strict
+
     rows = []
     with Path(path).open("r", encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
-                rows.append(json.loads(line))
+                rows.append(loads_strict(line))
     return rows
 
 
 def audit_frozen_cache(frozen: Path, cache_path: Path | None = None) -> dict[str, Any]:
     path = Path(cache_path or PREDICTION_CACHE)
-    cache = json.loads(path.read_text(encoding="utf-8"))
+    from matching_evaluator import loads_strict
+
+    cache = loads_strict(path.read_text(encoding="utf-8"))
     canonical = predictor_canonical()
     splits = {}
     for split in ("search-dev", "gate-dev"):
@@ -435,6 +538,12 @@ def audit_frozen_cache(frozen: Path, cache_path: Path | None = None) -> dict[str
         "cache_sha256": file_sha256(path),
         "cache_sha256_recomputed_this_round": True,
         "key_normalization": KEY_RULE,
+        "peak_contract": (
+            "ok must be boolean True. c_peaks and h_peaks must be lists of finite "
+            "non-bool numbers. NaN, Infinity, booleans, strings, and empty objects "
+            "are invalid_format. An observed nucleus with an empty list is nucleus_gap. "
+            "ok false and a total cache miss stay separate and are not low similarity."
+        ),
         "splits": splits,
         "matches_independent_review_counts": matches_review,
         "missing_cache_runtime_example": example,

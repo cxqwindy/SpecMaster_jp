@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from matching_evaluator import canonical_json, dump_json, load_json, validate_task
+from matching_evaluator import DuplicateJsonKey, canonical_json, dump_json, load_json, loads_strict, validate_task
 from step_03a_identity import (
     InputIdentityError,
     require_pair_id,
@@ -64,12 +64,50 @@ def shard_groups(rows: Sequence[Mapping[str, Any]]) -> list[list[Mapping[str, An
     return groups
 
 
-def _read_jsonl(path: Path) -> list[Any]:
-    rows = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            rows.append(json.loads(line))
-    return rows
+def read_jsonl_strict(path: Path) -> tuple[list[Any], list[dict[str, str]]]:
+    """Read JSONL and reject duplicate keys before any object is used.
+
+    A repeated key is an integrity error even when both values are equal.
+    The parser does not keep the first or last value.
+    """
+    rows: list[Any] = []
+    errors: list[dict[str, str]] = []
+    for line_number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(loads_strict(line))
+        except DuplicateJsonKey as exc:
+            errors.append({
+                "code": "duplicate_json_key",
+                "detail": f"{Path(path).name}:{line_number}:{exc.key}",
+            })
+        except json.JSONDecodeError as exc:
+            errors.append({
+                "code": "parse_error",
+                "detail": f"{Path(path).name}:{line_number}:{exc.msg}",
+            })
+    if errors:
+        return [], errors
+    return rows, []
+
+
+def merge_shard_directory(shard_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Re-read shard files with the strict loader, then merge by global pair id."""
+    errors: list[dict[str, str]] = []
+    rows: list[Any] = []
+    paths = sorted(Path(shard_dir).glob("shard_*.jsonl"), key=lambda item: int(item.stem.rsplit("_", 1)[1]))
+    for path in paths:
+        loaded, row_errors = read_jsonl_strict(path)
+        errors.extend(row_errors)
+        if not row_errors:
+            rows.extend(loaded)
+    if errors:
+        return [], errors
+    try:
+        return merge_prediction_rows(rows), []
+    except InputIdentityError as exc:
+        return [], exc.errors
 
 
 def _publication(directory: Path, *, written: bool, reason: str, errors: list[dict[str, str]]) -> None:
@@ -164,17 +202,31 @@ def execute_model_inputs(
         return _refuse(directory, "integrity_error.json", "pair_binding_missing", [
             {"code": "pair_binding_missing", "detail": "pair_binding.json"},
         ])
-    binding = load_json(binding_path)["pair_to_record"]
-    if scripts is None and (directory / "fixture_scripts.json").is_file():
-        scripts = load_json(directory / "fixture_scripts.json")["scripts"]
+    try:
+        binding = load_json(binding_path)["pair_to_record"]
+    except DuplicateJsonKey as exc:
+        return _refuse(directory, "integrity_error.json", "duplicate_json_key", [
+            {"code": "duplicate_json_key", "detail": f"pair_binding.json:{exc.key}"},
+        ])
+    script_path = directory / "fixture_scripts.json"
+    if scripts is None and script_path.is_file():
+        try:
+            scripts = load_json(script_path)["scripts"]
+        except DuplicateJsonKey as exc:
+            return _refuse(directory, "integrity_error.json", "duplicate_json_key", [
+                {"code": "duplicate_json_key", "detail": f"fixture_scripts.json:{exc.key}"},
+            ])
     scripts = dict(scripts or {})
+    raw_rows, input_errors = read_jsonl_strict(directory / "model_inputs.jsonl")
+    if input_errors:
+        return _refuse(directory, "integrity_error.json", "duplicate_or_invalid_json", input_errors)
 
     identity_errors: list[dict[str, str]] = []
     integrity_errors: list[dict[str, str]] = []
     resolved = []
     seen_pairs: set[int] = set()
     seen_records: set[str] = set()
-    for raw in _read_jsonl(directory / "model_inputs.jsonl"):
+    for raw in raw_rows:
         if not isinstance(raw, dict):
             identity_errors.append({"code": "illegal_input_row", "detail": type(raw).__name__})
             continue
@@ -256,10 +308,32 @@ def execute_model_inputs(
                     tools,
                     model,
                 )
+            except agent.ExecutionIntegrityError as exc:
+                context = exc.context
+                traces.append({
+                    "pair_id": item["pair_id"],
+                    "record_id": item["record_id"],
+                    "fail_reason": None,
+                    "failure_stage": context.get("stage"),
+                    "classified": False,
+                    "integrity": True,
+                    "exception_type": context.get("exception_type"),
+                    "attempts": context.get("attempts"),
+                    "raw_final_text": context.get("raw_final_text"),
+                    "elapsed_seconds": context.get("elapsed_seconds"),
+                    "released": {name: getattr(tool, "released", None) for name, tool in tools.items()},
+                    "score_published": False,
+                })
+                return _refuse(directory, "integrity_error.json", "integrity_exception", [
+                    {
+                        "code": str(context.get("exception_type")),
+                        "detail": f"{item['record_id']}:{context.get('stage')}:{exc.original}",
+                    },
+                ], traces)
             except (agent.ProfileRejected, agent.TaskInputError) as exc:
                 return _refuse(directory, "integrity_error.json", "config_or_task", [
                     {"code": type(exc).__name__, "detail": f"{item['record_id']}: {exc}"},
-                ])
+                ], traces)
             if synthetic_only and any(not getattr(tool, "synthetic", False) for tool in result["tools"].values()):
                 raise RuntimeError("execution tool is not synthetic")
             traces.append({
@@ -303,10 +377,9 @@ def execute_model_inputs(
     for index, produced in enumerate(produced_groups):
         text = "".join(canonical_json(prediction) + "\n" for prediction, _boundary, _result in produced)
         (shard_dir / f"shard_{index}.jsonl").write_text(text, encoding="utf-8")
-    disk_rows = []
-    for path in sorted(shard_dir.glob("shard_*.jsonl"), key=lambda item: int(item.stem.rsplit("_", 1)[1])):
-        disk_rows.extend(_read_jsonl(path))
-    merged = merge_prediction_rows(disk_rows)
+    merged, shard_errors = merge_shard_directory(shard_dir)
+    if shard_errors:
+        return _refuse(directory, "integrity_error.json", "shard_json", shard_errors, traces)
     boundaries = [boundary for produced in produced_groups for _prediction, boundary, _result in produced]
     dump_json(directory / "predictions.json", baseline._prediction_document(run, merged))
     dump_json(directory / "run_manifest.json", baseline._run_manifest(view, run, resolved))
@@ -423,7 +496,10 @@ def boundary_demonstration(directory: Path) -> dict[str, Any]:
     normal_exit = baseline.evaluate_directory(normal_dir)
     shard_rows = []
     for path in sorted((normal_dir / "shards").glob("shard_*.jsonl")):
-        shard_rows.append([json.loads(line)["pair_id"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()])
+        loaded, shard_errors = read_jsonl_strict(path)
+        if shard_errors:
+            raise RuntimeError(json.dumps(shard_errors))
+        shard_rows.append([row["pair_id"] for row in loaded])
 
     class CreateFailure(baseline.ScriptedTool):
         async def create(self, instance_id=None, create_kwargs=None, **_kwargs):
@@ -533,7 +609,9 @@ def boundary_demonstration(directory: Path) -> dict[str, Any]:
     integrity_dir = directory / "integrity"
     integrity_records = [_record(0, "rec-0", [baseline.ANSWER_NO])]
     integrity_bound = _fixture(integrity_dir, integrity_records)
-    raw_rows = _read_jsonl(integrity_dir / "model_inputs.jsonl")
+    raw_rows, read_errors = read_jsonl_strict(integrity_dir / "model_inputs.jsonl")
+    if read_errors:
+        raise RuntimeError(json.dumps(read_errors))
     raw_rows[0]["task"]["candidate_smiles"] = str(raw_rows[0]["task"]["candidate_smiles"]) + "C"
     (integrity_dir / "model_inputs.jsonl").write_text(
         "\n".join(json.dumps(row) for row in raw_rows) + "\n",
@@ -604,4 +682,275 @@ def boundary_demonstration(directory: Path) -> dict[str, Any]:
             "evaluation_report_exists": (integrity_dir / "evaluation_report.json").exists(),
             "errors": integrity["errors"],
         },
+    }
+
+
+def _three_records(directory: Path) -> tuple[Any, list[dict[str, Any]], dict[str, Any]]:
+    baseline = _baseline()
+    records = [
+        _record(0, "rec-0", [baseline.TOOL_CALL, baseline.ANSWER_YES], gold=1),
+        _record(1, "rec-1", [baseline.ANSWER_YES], gold=1),
+        _record(2, "rec-2", [baseline.ANSWER_NO], gold=0),
+    ]
+    return baseline, records, _fixture(directory, records)
+
+
+def _run_injection(directory: Path, *, tool_factory=None, model_factory=None) -> dict[str, Any]:
+    _baseline_module, records, bound = _three_records(directory)
+    before = (directory / "model_inputs.jsonl").read_bytes()
+    result = execute_model_inputs(
+        directory,
+        run_id="synthetic-fix2",
+        scripts={row["record_id"]: row["script"] for row in records},
+        dataset=bound,
+        tool_factory=tool_factory,
+        model_factory=model_factory,
+    )
+    error_path = directory / "integrity_error.json"
+    failure_path = directory / "execution_failure.json"
+    saved = load_json(error_path if error_path.is_file() else failure_path)
+    publication = load_json(directory / "publication.json")
+    traces = saved.get("traces") or []
+    failing = traces[-1] if traces else {}
+    return {
+        "predictions_written": result["predictions_written"],
+        "predictions_file_exists": (directory / "predictions.json").exists(),
+        "evaluation_report_exists": (directory / "evaluation_report.json").exists(),
+        "score_published": publication["score_published"],
+        "errors": result["errors"],
+        "pair_id": failing.get("pair_id"),
+        "record_id": failing.get("record_id"),
+        "failure_stage": failing.get("failure_stage"),
+        "exception_type": failing.get("exception_type"),
+        "fail_reason": failing.get("fail_reason"),
+        "classified": failing.get("classified"),
+        "attempts": failing.get("attempts"),
+        "raw_final_text": failing.get("raw_final_text"),
+        "elapsed_seconds": failing.get("elapsed_seconds"),
+        "released": failing.get("released"),
+        "trace_record_ids": [item.get("record_id") for item in traces],
+        "input_unchanged": (directory / "model_inputs.jsonl").read_bytes() == before,
+    }
+
+
+def integrity_and_unknown_cases(directory: Path) -> list[dict[str, Any]]:
+    """Inject integrity and unknown exceptions through the file entry."""
+    baseline = _baseline()
+    agent = baseline._import_agent()
+    directory = Path(directory)
+    cases = []
+
+    class CreateFault(baseline.ScriptedTool):
+        def __init__(self, name: str, error: BaseException):
+            super().__init__(name)
+            self.error = error
+
+        async def create(self, instance_id=None, create_kwargs=None, **_kwargs):
+            self.created += 1
+            raise self.error
+
+    class ExecuteFault(baseline.ScriptedTool):
+        def __init__(self, name: str, error: BaseException):
+            super().__init__(name)
+            self.error = error
+
+        async def execute(self, instance_id, arguments):
+            raise self.error
+
+    class GenerateFault(baseline.ScriptedModel):
+        def generate(self, **_kwargs):
+            raise agent.ProfileRejected(["count_atoms"])
+
+    specifications = [
+        ("create_task_input", "tool_create", CreateFault("spectral_match", agent.TaskInputError("bad task")), None),
+        ("create_profile", "tool_create", CreateFault("spectral_match", agent.ProfileRejected(["spectral_match"])), None),
+        ("execute_task_input", "tool_execute", ExecuteFault("count_atoms", agent.TaskInputError("bad task")), None),
+        ("execute_profile", "tool_execute", ExecuteFault("count_atoms", agent.ProfileRejected(["count_atoms"])), None),
+        ("generate_profile", "model_generate", None, GenerateFault),
+        ("execute_value_error", "tool_execute", ExecuteFault("count_atoms", ValueError("unknown")), None),
+    ]
+    for name, stage, tool, model_type in specifications:
+        case_dir = directory / name
+        held: dict[str, Any] = {}
+
+        def factory(record_id: str, tool=tool, held=held) -> dict[str, Any]:
+            tools = baseline.four_tools()
+            if record_id == "rec-0" and tool is not None:
+                tools[tool.name] = tool
+                held["tools"] = tools
+            return tools
+
+        def models(record_id: str, model_type=model_type):
+            if record_id == "rec-0" and model_type is not None:
+                return model_type()
+            return None
+
+        report = _run_injection(
+            case_dir,
+            tool_factory=factory,
+            model_factory=models if model_type is not None else None,
+        )
+        report["name"] = name
+        report["injected_stage"] = stage
+        cases.append(report)
+    return cases
+
+
+def duplicate_json_cases(directory: Path) -> dict[str, Any]:
+    """Feed raw JSON text with repeated keys through the file entry and shard merge."""
+    baseline = _baseline()
+    directory = Path(directory)
+    results = []
+
+    def task_text(bound: Mapping[str, Any]) -> str:
+        return json.dumps(bound["manifest"]["records"][0]["task"], ensure_ascii=False)
+
+    def one_row(name: str, line: str) -> dict[str, Any]:
+        case_dir = directory / name
+        record = _record(0, "rec-0", [baseline.ANSWER_YES], gold=1)
+        bound = _fixture(case_dir, [record])
+        path = case_dir / "model_inputs.jsonl"
+        path.write_text(line.replace("__TASK__", task_text(bound)) + "\n", encoding="utf-8")
+        before = path.read_bytes()
+        result = execute_model_inputs(
+            case_dir,
+            run_id="synthetic-json",
+            scripts={"rec-0": record["script"]},
+            dataset=bound,
+        )
+        return {
+            "name": name,
+            "predictions_written": result["predictions_written"],
+            "predictions_file_exists": (case_dir / "predictions.json").exists(),
+            "evaluation_report_exists": (case_dir / "evaluation_report.json").exists(),
+            "score_published": False if not (case_dir / "publication.json").is_file() else load_json(case_dir / "publication.json")["score_published"],
+            "errors": result["errors"],
+            "input_unchanged": path.read_bytes() == before,
+        }
+
+    results.append(one_row(
+        "true_then_zero",
+        '{"pair_id":true,"pair_id":0,"record_id":"rec-0","task":__TASK__}',
+    ))
+    results.append(one_row(
+        "same_value_pair_id",
+        '{"pair_id":0,"pair_id":0,"record_id":"rec-0","task":__TASK__}',
+    ))
+    record = _record(0, "rec-0", [baseline.ANSWER_YES], gold=1)
+    field_dir = directory / "duplicate_task_field"
+    field_bound = _fixture(field_dir, [record])
+    field_task = json.dumps(field_bound["manifest"]["records"][0]["task"], ensure_ascii=False)
+    field_line = '{"pair_id":0,"record_id":"rec-0","task":{"candidate_smiles":"CCO",' + field_task[1:] + '}\n'
+    field_path = field_dir / "model_inputs.jsonl"
+    field_path.write_text(field_line, encoding="utf-8")
+    field_before = field_path.read_bytes()
+    field = execute_model_inputs(field_dir, run_id="synthetic-json", scripts={"rec-0": record["script"]}, dataset=field_bound)
+    results.append({
+        "name": "duplicate_task_field",
+        "predictions_written": field["predictions_written"],
+        "predictions_file_exists": (field_dir / "predictions.json").exists(),
+        "evaluation_report_exists": (field_dir / "evaluation_report.json").exists(),
+        "score_published": load_json(field_dir / "publication.json")["score_published"],
+        "errors": field["errors"],
+        "input_unchanged": field_path.read_bytes() == field_before,
+    })
+    task_dir = directory / "duplicate_physical_field"
+    bound = _fixture(task_dir, [record])
+    task = bound["manifest"]["records"][0]["task"]
+    rendered = json.dumps(task, ensure_ascii=False)
+    needle = '"delta (ppm)": 57.8'
+    if needle not in rendered:
+        needle = '"delta (ppm)":57.8'
+    rendered = rendered.replace(needle, needle + ", " + needle, 1)
+    line = '{"pair_id":0,"record_id":"rec-0","task":' + rendered + '}\n'
+    target = task_dir / "model_inputs.jsonl"
+    target.write_text(line, encoding="utf-8")
+    before = target.read_bytes()
+    physical = execute_model_inputs(task_dir, run_id="synthetic-json", scripts={"rec-0": record["script"]}, dataset=bound)
+    results.append({
+        "name": "duplicate_physical_field",
+        "predictions_written": physical["predictions_written"],
+        "predictions_file_exists": (task_dir / "predictions.json").exists(),
+        "evaluation_report_exists": (task_dir / "evaluation_report.json").exists(),
+        "score_published": load_json(task_dir / "publication.json")["score_published"],
+        "errors": physical["errors"],
+        "input_unchanged": target.read_bytes() == before,
+    })
+    alias_dir = directory / "legal_alias"
+    alias_record = _record(0, "rec-0", [baseline.ANSWER_YES], gold=1)
+    alias_bound = _fixture(alias_dir, [alias_record])
+    alias_task = json.dumps(alias_bound["manifest"]["records"][0]["task"], ensure_ascii=False)
+    (alias_dir / "model_inputs.jsonl").write_text(
+        '{"pair_id":0,"_pair_id":0,"record_id":"rec-0","task":' + alias_task + '}\n',
+        encoding="utf-8",
+    )
+    alias = execute_model_inputs(
+        alias_dir,
+        run_id="synthetic-alias",
+        scripts={"rec-0": alias_record["script"]},
+        dataset=alias_bound,
+    )
+    alias_exit = baseline.evaluate_directory(alias_dir) if alias["predictions_written"] else None
+    conflict_dir = directory / "conflict_alias"
+    conflict_record = _record(0, "rec-0", [baseline.ANSWER_YES], gold=1)
+    conflict_bound = _fixture(conflict_dir, [conflict_record])
+    conflict_task = json.dumps(conflict_bound["manifest"]["records"][0]["task"], ensure_ascii=False)
+    conflict_path = conflict_dir / "model_inputs.jsonl"
+    conflict_path.write_text(
+        '{"pair_id":0,"_pair_id":1,"record_id":"rec-0","task":' + conflict_task + '}\n',
+        encoding="utf-8",
+    )
+    conflict_before = conflict_path.read_bytes()
+    conflict = execute_model_inputs(
+        conflict_dir,
+        run_id="synthetic-json",
+        scripts={"rec-0": conflict_record["script"]},
+        dataset=conflict_bound,
+    )
+    legal_dir = directory / "legal_line"
+    legal_record = _record(0, "rec-0", [baseline.ANSWER_YES], gold=1)
+    legal_bound = _fixture(legal_dir, [legal_record])
+    legal = execute_model_inputs(
+        legal_dir,
+        run_id="synthetic-legal",
+        scripts={"rec-0": legal_record["script"]},
+        dataset=legal_bound,
+    )
+    legal_exit = baseline.evaluate_directory(legal_dir) if legal["predictions_written"] else None
+    shard_dir = directory / "shard_duplicate"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    (shard_dir / "shard_0.jsonl").write_text(
+        '{"pair_id":true,"pair_id":0,"record_id":"rec-0","_pair_id":0,"run_id":"synthetic-json","_harness_run_id":"synthetic-json","answer":"Yes."}\n',
+        encoding="utf-8",
+    )
+    (shard_dir / "shard_1.jsonl").write_text(
+        '{"pair_id":1,"_pair_id":1,"record_id":"rec-1","run_id":"synthetic-json","_harness_run_id":"synthetic-json","answer":"No."}\n',
+        encoding="utf-8",
+    )
+    merged, shard_errors = merge_shard_directory(shard_dir)
+    legal_shard = directory / "shard_legal"
+    legal_shard.mkdir(parents=True)
+    (legal_shard / "shard_0.jsonl").write_text(
+        "\n".join([
+            '{"pair_id":2,"_pair_id":2,"record_id":"rec-2","run_id":"synthetic-json","_harness_run_id":"synthetic-json","answer":"No."}',
+            '{"pair_id":0,"_pair_id":0,"record_id":"rec-0","run_id":"synthetic-json","_harness_run_id":"synthetic-json","answer":"Yes."}',
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    legal_merged, legal_errors = merge_shard_directory(legal_shard)
+    return {
+        "rows": results,
+        "legal_alias_predictions_written": alias["predictions_written"],
+        "legal_alias_pair_id": None if not alias["predictions_written"] else load_json(alias_dir / "predictions.json")["predictions"][0]["pair_id"],
+        "legal_alias_evaluate_exit": alias_exit,
+        "conflict_alias_predictions_written": conflict["predictions_written"],
+        "conflict_alias_errors": conflict["errors"],
+        "conflict_alias_input_unchanged": conflict_path.read_bytes() == conflict_before,
+        "legal_line_predictions_written": legal["predictions_written"],
+        "legal_line_pair_id": None if not legal["predictions_written"] else load_json(legal_dir / "predictions.json")["predictions"][0]["pair_id"],
+        "legal_line_evaluate_exit": legal_exit,
+        "shard_duplicate_rows": merged,
+        "shard_duplicate_errors": shard_errors,
+        "shard_legal_pair_ids": [row["pair_id"] for row in legal_merged],
+        "shard_legal_errors": legal_errors,
     }

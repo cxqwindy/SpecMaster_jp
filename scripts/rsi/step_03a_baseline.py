@@ -1169,6 +1169,7 @@ def source_manifest() -> dict[str, Any]:
         REPO / "scripts" / "rsi" / "step_03a_prepare_baseline.py",
         REPO / "tests" / "test_step_03a_baseline.py",
         REPO / "tests" / "test_step_03a_fix.py",
+        REPO / "tests" / "test_step_03a_fix2.py",
         OA_ROOT / "recipe" / "nmr_matching_agent" / "prompt.py",
         OA_ROOT / "recipe" / "nmr_matching_agent" / "standalone_infer_matching.py",
     ]
