@@ -39,6 +39,7 @@ from matching_evaluator import (
     validate_task,
 )
 from step_02a_fingerprints import structure_keys
+from step_03a_identity import require_pair_id, require_record_id, require_run_id
 from step_03a_profile import (
     A0_CHECKPOINT,
     A0_PROFILE,
@@ -639,9 +640,9 @@ def scored_fail_reason(fail_reason: str | None) -> str | None:
 
 def standalone_prediction(
     *,
-    pair_id: int,
-    record_id: str,
-    run_id: str,
+    pair_id: Any,
+    record_id: Any,
+    run_id: Any,
     raw_final_text: str | None,
     fail_reason: str | None,
     observed_task_sha256: str | None,
@@ -649,12 +650,16 @@ def standalone_prediction(
     tool_calls: int | None,
     elapsed_seconds: float | None,
 ) -> dict[str, Any]:
+    """Adapt one terminal row. Illegal identities raise and are not coerced."""
+    pair = require_pair_id(pair_id)
+    record = require_record_id(record_id)
+    run = require_run_id(run_id)
     row: dict[str, Any] = {
-        "pair_id": int(pair_id),
-        "_pair_id": int(pair_id),
-        "record_id": record_id,
-        "run_id": run_id,
-        "_harness_run_id": run_id,
+        "pair_id": pair,
+        "_pair_id": pair,
+        "record_id": record,
+        "run_id": run,
+        "_harness_run_id": run,
         "answer": "" if raw_final_text is None else raw_final_text,
         "fail_reason": scored_fail_reason(fail_reason),
         "observed_task_sha256": observed_task_sha256,
@@ -678,10 +683,15 @@ def _import_agent():
     return agent
 
 
-def run_profile_case(case: Mapping[str, Any], script: Sequence[str], tools: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def run_profile_case(
+    case: Mapping[str, Any],
+    script: Sequence[str],
+    tools: Mapping[str, Any] | None = None,
+    model: Any | None = None,
+) -> dict[str, Any]:
     agent = _import_agent()
     tokenizer = ScriptedTokenizer(script)
-    model = ScriptedModel()
+    model = ScriptedModel() if model is None else model
     selected = dict(four_tools() if tools is None else tools)
     result = asyncio.run(agent.run_agent(
         tokenizer,
@@ -783,18 +793,31 @@ def _write_dataset(directory: Path, records: Sequence[Mapping[str, Any]]) -> dic
 def _boundary_from_result(record: Mapping[str, Any], result: Mapping[str, Any]) -> dict[str, Any]:
     tokenizer = result["tokenizer"]
     tools = result["tools"]
-    raw_prompt = next(iter(tools.values())).raw_prompts[0]
-    schema = tokenizer.seen_tools[0] or []
+    prompts = next(iter(tools.values())).raw_prompts
+    schema = tokenizer.seen_tools[0] if tokenizer.seen_tools else []
+    if prompts:
+        user_sha = sha256_bytes(prompts[0][1]["content"])
+        system_sha = sha256_bytes(prompts[0][0]["content"])
+    else:
+        user_sha = result.get("observed_task_sha256")
+        system_sha = None
     return {
         "record_id": record["record_id"],
         "pair_id": record["pair_id"],
         "boundary_entered": bool(result["boundary_entered"]),
         "observed_task_sha256": result["observed_task_sha256"],
-        "user_sha256": sha256_bytes(raw_prompt[1]["content"]),
-        "system_prompt_sha256": sha256_bytes(raw_prompt[0]["content"]),
+        "user_sha256": user_sha,
+        "system_prompt_sha256": system_sha,
         "tool_schema_sha256": result["tool_schema_sha256"],
         "tool_names": [item["function"]["name"] for item in schema],
         "synthetic": True,
+        "tool_create_attempts": result.get("tool_create_attempts"),
+        "tool_creates": result.get("tool_creates"),
+        "tool_execute_attempts": result.get("tool_execute_attempts"),
+        "tool_executions": result.get("tool_executions"),
+        "failure_stage": result.get("failure_stage"),
+        "classified": result.get("classified"),
+        "released": {name: getattr(tool, "released", None) for name, tool in tools.items()},
     }
 
 
@@ -889,48 +912,25 @@ def _apply_fault(directory: Path, fault: str, records: Sequence[Mapping[str, Any
 
 
 def dry_run(directory: Path, fault: str | None = None) -> dict[str, Any]:
-    """Run the real profile path on a synthetic fixture. No official C0 score is written."""
+    """Read a synthetic model_inputs file through the shared execution entry."""
+    from step_03a_execute import execute_model_inputs, write_model_inputs
+
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     records = _synthetic_records()
     bound = _write_dataset(directory, records)
-    by_id = {row["record_id"]: row for row in bound["manifest"]["records"]}
+    write_model_inputs(directory, records, bound["manifest"])
     run_id = "synthetic-" + uuid.uuid4().hex
-    shard_dir = directory / "shards"
-    shard_dir.mkdir()
-    order = [records[2], records[0], records[1]]
-    shards = [order[:2], order[2:]]
-    boundaries = []
-    shard_rows = []
-    for index, shard in enumerate(shards):
-        lines = []
-        for record in shard:
-            stamped = by_id[record["record_id"]]
-            result = run_profile_case(stamped, record["script"])
-            if any(not tool.synthetic for tool in result["tools"].values()):
-                raise RuntimeError("dry-run tool is not synthetic")
-            row = standalone_prediction(
-                pair_id=record["pair_id"],
-                record_id=record["record_id"],
-                run_id=run_id,
-                raw_final_text=result["raw_final_text"],
-                fail_reason=result["fail_reason"],
-                observed_task_sha256=result["observed_task_sha256"],
-                reconstructed_answer=result["reconstructed_answer"],
-                tool_calls=result["tool_executions"],
-                elapsed_seconds=result["elapsed_seconds"],
-            )
-            lines.append(row)
-            boundaries.append(_boundary_from_result(record, result))
-        dump_path = shard_dir / f"shard_{index}.jsonl"
-        dump_path.write_text("".join(canonical_json(row) + "\n" for row in lines), encoding="utf-8")
-        shard_rows.extend(lines)
-    merged = sorted(shard_rows, key=lambda row: int(row["pair_id"]))
-    if [row["pair_id"] for row in merged] != [0, 1, 2]:
+    executed = execute_model_inputs(
+        directory,
+        run_id=run_id,
+        scripts={row["record_id"]: row["script"] for row in records},
+        dataset=bound,
+    )
+    if not executed["predictions_written"]:
+        raise RuntimeError(json.dumps(executed["errors"]))
+    if executed["merged_pair_ids"] != [0, 1, 2]:
         raise RuntimeError("merge lost a global pair id")
-    dump_json(directory / "predictions.json", _prediction_document(run_id, merged))
-    dump_json(directory / "run_manifest.json", _run_manifest(bound, run_id, records))
-    dump_json(directory / "boundary_log.json", {"records": boundaries, "synthetic": True, "model_loaded": False})
     if fault:
         _apply_fault(directory, fault, records)
     exit_code = evaluate_directory(directory)
@@ -1061,7 +1061,15 @@ def future_run(split: str, *, execute: bool = False) -> dict[str, Any]:
         "executed": False,
         "refused": False,
         "plan_only": True,
+        "reason": (
+            "plan only. This command is not a connected baseline launch. "
+            "Predictor coverage, cache policy, and preparation cost are pending."
+        ),
         "split": "search-dev",
+        "formal_baseline_command": False,
+        "real_backend": "not_connected",
+        "predictor_cache_plan": "pending",
+        "preparation_cost": "pending",
         "gpu_would_be_required_if_executed_later": True,
         "model_loaded": False,
         "predictor_called": False,
@@ -1092,11 +1100,32 @@ def run_plan(manifest: Mapping[str, Any]) -> dict[str, Any]:
         "status": "not_executed",
         "step": "03B",
         "executed_in_03a": False,
+        "formal_baseline_launchable": False,
         "command": (
-            "A later step may run scripts/rsi/step_03a_prepare_baseline.py future-run "
-            "--split search-dev --execute after an independent review assigns a GPU and a time budget. "
-            "That command is refused in step 03A."
+            "No formal baseline command is connected. future-run remains a refusal or a plan, "
+            "including future-run --split search-dev --execute. "
+            "A search-dev run needs a selected predictor strategy, a GPU assignment, and a time budget."
         ),
+        "commands": {
+            "planned": "not connected",
+            "real_backend": "not_connected",
+            "executed_this_step": [
+                "CPU cache-coverage audit",
+                "synthetic model_inputs file entry",
+                "identity rejection",
+                "exception-boundary fixture",
+            ],
+        },
+        "predictor_and_cache": {
+            "status": "pending",
+            "selected_strategy": None,
+            "options_prepared_not_enabled": ["cache_only", "online_on_miss"],
+            "preparation_cost": "pending",
+            "note": (
+                "Cache coverage is incomplete and no online refill is bound. "
+                "future-run does not start the formal baseline."
+            ),
+        },
         "input": str(FROZEN_DIR / "search-dev" / "model_inputs.jsonl"),
         "output": "a new rsi_runs/step_03b_<Asia/Shanghai timestamp>/ directory",
         "weights": {
@@ -1124,7 +1153,8 @@ def run_plan(manifest: Mapping[str, Any]) -> dict[str, Any]:
             "GPU assignment",
             "per-item and job time budget",
             "smoke-sample size N",
-            "independent acceptance of step 03A",
+            "predictor/cache strategy and preparation cost",
+            "independent acceptance of this 03A repair",
         ],
     }
 
@@ -1132,9 +1162,13 @@ def run_plan(manifest: Mapping[str, Any]) -> dict[str, Any]:
 def source_manifest() -> dict[str, Any]:
     paths = [
         REPO / "scripts" / "rsi" / "step_03a_profile.py",
+        REPO / "scripts" / "rsi" / "step_03a_identity.py",
+        REPO / "scripts" / "rsi" / "step_03a_predictor.py",
+        REPO / "scripts" / "rsi" / "step_03a_execute.py",
         REPO / "scripts" / "rsi" / "step_03a_baseline.py",
         REPO / "scripts" / "rsi" / "step_03a_prepare_baseline.py",
         REPO / "tests" / "test_step_03a_baseline.py",
+        REPO / "tests" / "test_step_03a_fix.py",
         OA_ROOT / "recipe" / "nmr_matching_agent" / "prompt.py",
         OA_ROOT / "recipe" / "nmr_matching_agent" / "standalone_infer_matching.py",
     ]
