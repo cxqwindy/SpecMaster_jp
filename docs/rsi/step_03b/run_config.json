@@ -1,0 +1,271 @@
+{
+  "schema_version": "step03b.approved-run-config.v1",
+  "date": "2026-12-01",
+  "timezone": "Asia/Shanghai",
+  "status": "authorized_not_executed",
+  "authorization": {
+    "source": "User confirmation in this chat on 2026-12-01",
+    "user_confirmed": {
+      "gpu_allocation": "All eight local 80GB A100 GPUs",
+      "smoke_n": 16,
+      "per_item_timeout_seconds": 900,
+      "job_wall_seconds": 7200,
+      "predictor_policy": "Use existing prediction service to fill and freeze the smoke cache before inference"
+    },
+    "real_execution_authorized": true,
+    "new_launch_confirmation_required": false,
+    "server_implementer": "Cursor",
+    "independent_reviewer": "ChatGPT"
+  },
+  "base_commits": {
+    "specmaster": "2d425fa2a8c0ba3da62568040097331bcbe2d523",
+    "open_agentrl": "967efeff275f7e61604d256a25cd59ad0b1bd7b3",
+    "llama_factory": "cabe59a343c89e343dd731798ea21f6fdf9989ca"
+  },
+  "branch": "rsi/step-03b-real-smoke",
+  "scope": {
+    "source_split": "search-dev",
+    "real_smoke_runs": 1,
+    "full_search_dev": false,
+    "gate_dev": false,
+    "test_2000": false,
+    "training": false,
+    "improvement_candidates": false,
+    "stop_after": "Independent review of completed or incomplete smoke artifacts"
+  },
+  "gpu": {
+    "selection": "all_8_local_A100_80GB",
+    "count": 8,
+    "bind_actual_uuid_and_visible_index_before_launch": true,
+    "topology": "8 independent single-GPU BF16 model replicas",
+    "workers": 8,
+    "assignment": "selection_rank modulo 8",
+    "batch_size_per_worker": 1,
+    "model_load_concurrency": 2,
+    "worker_cuda_device": "cuda:0 after restricting CUDA_VISIBLE_DEVICES",
+    "terminate_unrelated_processes": false
+  },
+  "budgets": {
+    "per_item_seconds": 900,
+    "whole_run_seconds": 7200,
+    "clock": "monotonic",
+    "whole_run_starts": "At real run launch before selection verification and asset preflight",
+    "whole_run_includes": [
+      "selection and asset preflight",
+      "prediction cache preparation including retries",
+      "model loading and any worker reloading",
+      "agent inference and tool calls",
+      "aggregation"
+    ],
+    "implementation_and_cpu_tests": "Recorded separately before real run launch",
+    "reset_on_retry": false,
+    "inference_attempts_per_record": 1,
+    "deadline_action": "Stop dispatch, terminate owned worker processes, retain started vs unscheduled and known costs; record any shutdown overrun separately"
+  },
+  "model": {
+    "path": "/fs_mol/cxq/Xmaster_AgentRL/repair_sft/LLaMA-Factory/saves/qwen3-32b-nmr-matching-tool/full-v6_1",
+    "profile": "a0_v61_four_tool",
+    "dtype": "bfloat16",
+    "router": false,
+    "tool_names": [
+      "count_atoms",
+      "spectral_match",
+      "check_substructure",
+      "functional_group_scan"
+    ],
+    "generation": {
+      "max_turns": 6,
+      "max_new_tokens_per_turn": 1024,
+      "do_sample": false,
+      "repetition_penalty": 1.05,
+      "preserve_existing_stop_markers": true,
+      "record_actual_merged_parameters": true
+    },
+    "quantization": false,
+    "alternate_inference_framework": false,
+    "weight_sha256": {
+      "model-00001-of-00002.safetensors": "d59b62768da144d7d714c54aeb914ddb7643cc3ce73113c027c8133ade845d7f",
+      "model-00002-of-00002.safetensors": "cd0f8ab63cf6c9335adcc16dede7967a28d71d3c91eaf9226e41445e37b87cf3"
+    }
+  },
+  "selection": {
+    "domain": "step_03b.smoke.v1",
+    "algorithm": "SHA256(UTF8(domain + NUL + record_id)), ascending digest then record_id, first 16",
+    "source": "/fs_mol/cxq/SpecMaster_jp/rsi_runs/step_02b3_20261126T230922+0800/search-dev/model_inputs.jsonl",
+    "source_sha256": "5f119a9fcacb8e9a0121710d0c3c48cbd3e48b6cc2f6db8bd356f56578bc3f55",
+    "parent_logical_data_sha256": "8b541261d30933cddad1a06ef78d3855df648b37cfca97f90c708c0622897be1",
+    "n": 16,
+    "keep_source_pair_ids": true,
+    "ordered_record_ids_sha256": "4b4a52bdbb28ff2c823a2da6b70105e96604f30474d083244c6bc8fc7776a99c",
+    "ordered_id_hash_format": "UTF-8 record_id joined with LF, with final LF",
+    "expected_records": [
+      {
+        "selection_rank": 0,
+        "pair_id": 1055,
+        "record_id": "2242595a8aa8f5d7b47a48cecdc3b8fb5b4fe16ffd885722e5ad56ea946ae727",
+        "selection_sha256": "001418cce63aa79095dbb47151ac9b9b8c5aebdae7bff5a6bfbbd524dd965707",
+        "worker_slot": 0
+      },
+      {
+        "selection_rank": 1,
+        "pair_id": 1571,
+        "record_id": "b72c33fffca2b11ceaafbc3611702eecf37bec64b1f0323bb22be3e0ca268d6b",
+        "selection_sha256": "00502af8b929e5481a1d8b82d56d120340672ad240ca11565ecba3d415e8767e",
+        "worker_slot": 1
+      },
+      {
+        "selection_rank": 2,
+        "pair_id": 1569,
+        "record_id": "d8405fc2726960046012867ffa32625813dd2e65ea61fff0556ff5c4ed1dada2",
+        "selection_sha256": "005e897aefdf1e97b334d62bffa103379b91b682d5c01f7a49456b8ca7427f85",
+        "worker_slot": 2
+      },
+      {
+        "selection_rank": 3,
+        "pair_id": 644,
+        "record_id": "9c64e2c649946dbfeb785802cafc47e610bc1853d8ac16fcc0b57118a0835825",
+        "selection_sha256": "006ad844d351c9306bc8e0d5cc642e789494fa57a9302a0a03d96d9c3967ca95",
+        "worker_slot": 3
+      },
+      {
+        "selection_rank": 4,
+        "pair_id": 1554,
+        "record_id": "7ffcd7afbf25c644eba89832b991ee5833312f0d0156a2456c4c05544f7655a1",
+        "selection_sha256": "00987b7fc3cebb9a242318a5b47b76b65ff62fdc34ca0dc3abc52afe101c5f60",
+        "worker_slot": 4
+      },
+      {
+        "selection_rank": 5,
+        "pair_id": 101,
+        "record_id": "f0af49226a653403c250be86bf4e37f6be9ac94ae958e2c5d257bf4577c61cfc",
+        "selection_sha256": "009b5a9747392066d3c8eef83ecff9cc35f3f4581c2184142f5218c3e7615ebf",
+        "worker_slot": 5
+      },
+      {
+        "selection_rank": 6,
+        "pair_id": 1829,
+        "record_id": "61fede2e1e8dd1616a561d07b468a4728e2352cdd35c9c3819a9cfab9274a069",
+        "selection_sha256": "00ccbc0c95e1774d3899ba6f5124935ba1a3d4db417786d8820274229ee64761",
+        "worker_slot": 6
+      },
+      {
+        "selection_rank": 7,
+        "pair_id": 1581,
+        "record_id": "cdceb04daebfa1dcd7422262258577bb5fcb2cefcd0a3f0a8f69e90e3df3a03a",
+        "selection_sha256": "0118f10d13fda8ddfd767fa4b1be05327a01d36d03ffbb748ac9edcda9d2753f",
+        "worker_slot": 7
+      },
+      {
+        "selection_rank": 8,
+        "pair_id": 1183,
+        "record_id": "523abe9bff9ab702a10e67336e45604832043cf7febbc3b41af5a1b4ac7d431d",
+        "selection_sha256": "01267fc4828f1d47d0c306ad4934490da48bdcf453106c8393628936e8fa0928",
+        "worker_slot": 0
+      },
+      {
+        "selection_rank": 9,
+        "pair_id": 1052,
+        "record_id": "bc4e881cfe3d696fa0c85bef032ac2ad0307e6d691722893295a8d2732db4809",
+        "selection_sha256": "016151e5d952610435441d56c4ce95f3cf4c4da91b0740b3f1e4c25d71c9d461",
+        "worker_slot": 1
+      },
+      {
+        "selection_rank": 10,
+        "pair_id": 1322,
+        "record_id": "be008c314b8a739b462710aab15a43cd2ae9f9286f76e780517079e892b0ad87",
+        "selection_sha256": "017207742600839520cd638ff294d8166eb8eec3e2b563ab01ceacffe89d7705",
+        "worker_slot": 2
+      },
+      {
+        "selection_rank": 11,
+        "pair_id": 918,
+        "record_id": "07e62f3655ed37d39f5eed134244bd1a508f636a0de396000afb083539080f89",
+        "selection_sha256": "017447f65f11b3c75a190d719ec71df50d9fe70066921c1d322fc402e9ea83ee",
+        "worker_slot": 3
+      },
+      {
+        "selection_rank": 12,
+        "pair_id": 917,
+        "record_id": "136b6e96b10287b647444f270dbdc9f346b14c7dcba77b8a198587125f6c551b",
+        "selection_sha256": "019ea25f1b6fa4495fa50616968d82ad7a216f4ea2cc086d9c3460e81c1b0b5b",
+        "worker_slot": 4
+      },
+      {
+        "selection_rank": 13,
+        "pair_id": 1059,
+        "record_id": "6589312d2b8bb614b711c5c1c6d7401bf308ec9445d445ee5165bac36185db1c",
+        "selection_sha256": "023840fca20ffee367f75bba29a4a61c9f1ad59ae52bbdc8f4f99f2e6d64a4b0",
+        "worker_slot": 5
+      },
+      {
+        "selection_rank": 14,
+        "pair_id": 311,
+        "record_id": "43afa06af35097df7db881d9839ce2c365e37366326a850fede3c5806b097e96",
+        "selection_sha256": "0238c5da92b8dcae91381da6a3f1dc3a01011537603a0c9eb229e7b336b82f5a",
+        "worker_slot": 6
+      },
+      {
+        "selection_rank": 15,
+        "pair_id": 1157,
+        "record_id": "cf008066180b2dda20b4b9e2ad69801acbfe93b015a8db45d4ed6a6951e63dcd",
+        "selection_sha256": "027750666c25d958569587bf9805e7e06df74462c1a75be6811f11f1959bed5f",
+        "worker_slot": 7
+      }
+    ],
+    "uses_gold": false,
+    "uses_cache_hits": false
+  },
+  "predictor": {
+    "preparation_policy": "existing service fills only selected candidates, then freeze",
+    "inference_policy": "cache_only",
+    "allow_remote_predict_during_inference": false,
+    "client_path": "/fs_mol/cxq/SpecMaster_jp/perturbation_generator/nmr_predictor.py",
+    "client_sha256": "7275459b2f92256040476f0e0adf6118d5357027018a6d702083300c20117e77",
+    "preserve_existing_backend_selection": true,
+    "automatic_backend_fallback": false,
+    "preserved_http_request_defaults": {
+      "solvent": "CDCl3",
+      "mhz_h": 400,
+      "plot": false,
+      "return_image": "none"
+    },
+    "defaults_are_observed_spectrum_metadata": false,
+    "backend_version": "Resolve from existing deployment or response; explicit unknown is allowed for this frozen-cache smoke",
+    "request_concurrency": 4,
+    "request_timeout_seconds": 60,
+    "max_attempts_per_unique_candidate": 2,
+    "max_prediction_attempts_total": 32,
+    "retry_only": "One explicitly transient network/service failure; record all attempts and remaining deadline",
+    "require_valid_cache_for_all_selected_tasks": true,
+    "cache_file": "smoke_prediction_cache.json",
+    "overwrite_legacy_cache": false,
+    "legacy_cache_sha256": "6cf48dd240a81b6f8653cdc8fb49eac40d9fe17ab4013b1bda709a9deaf3898b",
+    "preflight_reference": {
+      "unique_candidate_strings": 16,
+      "legacy_cache_present_rows": 0
+    }
+  },
+  "evaluation": {
+    "protocol": "step_02b2.v1",
+    "primary_metric": "balanced_accuracy_valid",
+    "invalid_policy": "exclude_from_primary",
+    "statistics_enabled": false,
+    "promotion_enabled": false,
+    "derive_subset_manifest": true,
+    "gold_isolated_from_workers": true,
+    "raw_final_text_for_scoring": true,
+    "missing_rows_are_integrity_failure": true,
+    "smoke_accuracy_threshold": null,
+    "smoke_coverage_threshold": null,
+    "complete_search_baseline": false,
+    "config_hash_note": "Evaluator config_sha256 binds evaluator config; effective experiment config uses a separate digest"
+  },
+  "current_status": {
+    "server_implementation_started": false,
+    "cache_prepared": false,
+    "model_loaded": false,
+    "run_executed": false,
+    "smoke_complete": false,
+    "real_inference_ready": false
+  }
+}
