@@ -19,7 +19,6 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -53,11 +52,13 @@ from step_03a_baseline import (  # noqa: E402
     standalone_prediction,
 )
 from step_03a_execute import merge_prediction_rows, read_jsonl_strict  # noqa: E402
+from step_03a_identity import require_pair_id, require_record_id  # noqa: E402
 from step_03a_predictor import (  # noqa: E402
     RECORDED_WEIGHTS,
     RUNTIME_FILES,
     classify_prediction,
     file_sha256,
+    finite_shift,
     first_wins_index,
     lookup_cached_prediction,
 )
@@ -367,24 +368,64 @@ def _store_prediction(cache: dict[str, dict[str, Any]], smiles: str, task: Mappi
             cache[alias] = stored
 
 
+def _rejected_peaks() -> dict[str, Any]:
+    """A container classify_prediction rejects. Do not coerce it into an empty list."""
+    return {"ok": True, "c_peaks": {"rejected": True}, "h_peaks": {"rejected": True}}
+
+
+def _atom_payload_rejected(payload: Mapping[str, Any]) -> bool:
+    """Reject illegal atom containers before the extractor calls float()."""
+    shifts = payload.get("atoms_shift")
+    if not isinstance(shifts, list) or not shifts:
+        return True
+    for value in shifts:
+        if value is None:
+            continue
+        if not finite_shift(value):
+            return True
+    for key in ("C_groups", "H_groups"):
+        if payload.get(key) is None:
+            continue
+        groups = payload.get(key)
+        if not isinstance(groups, list):
+            return True
+        for group in groups:
+            if not isinstance(group, list):
+                return True
+            for index in group:
+                if isinstance(index, bool) or not isinstance(index, int):
+                    return True
+                if index <= 0 or index > len(shifts):
+                    return True
+    smiles = payload.get("smiles_with_atom_order")
+    if smiles is not None and not isinstance(smiles, str):
+        return True
+    return False
+
+
 def peaks_from_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, Mapping):
+        return _rejected_peaks()
     _extract_peaks_from_result = _predictor()._extract_peaks_from_result
 
     if payload.get("atoms_shift") or payload.get("C_groups") is not None or payload.get("smiles_with_atom_order"):
+        if _atom_payload_rejected(payload):
+            return _rejected_peaks()
         extracted = _extract_peaks_from_result(dict(payload))
-    elif "c_peaks" in payload or "h_peaks" in payload:
-        extracted = {
+        c_peaks = extracted.get("c_peaks")
+        h_peaks = extracted.get("h_peaks")
+        if not isinstance(c_peaks, list) or not isinstance(h_peaks, list):
+            return _rejected_peaks()
+        if any(not finite_shift(item) for item in [*c_peaks, *h_peaks]):
+            return _rejected_peaks()
+        return {"ok": extracted.get("ok") is True, "c_peaks": c_peaks, "h_peaks": h_peaks}
+    if "c_peaks" in payload or "h_peaks" in payload or "ok" in payload:
+        return {
             "ok": payload.get("ok"),
-            "c_peaks": payload.get("c_peaks"),
-            "h_peaks": payload.get("h_peaks"),
+            "c_peaks": payload["c_peaks"] if "c_peaks" in payload else None,
+            "h_peaks": payload["h_peaks"] if "h_peaks" in payload else None,
         }
-    else:
-        extracted = {"ok": False, "c_peaks": [], "h_peaks": []}
-    return {
-        "ok": extracted.get("ok") is True,
-        "c_peaks": extracted.get("c_peaks") if isinstance(extracted.get("c_peaks"), list) else [],
-        "h_peaks": extracted.get("h_peaks") if isinstance(extracted.get("h_peaks"), list) else [],
-    }
+    return {"ok": False, "c_peaks": None, "h_peaks": None}
 
 
 def public_endpoint(url: str) -> dict[str, Any]:
@@ -485,20 +526,74 @@ def http_transport(smiles: str, timeout_s: float) -> dict[str, Any]:
     }
 
 
-def legacy_transport(smiles: str, timeout_s: float) -> dict[str, Any]:
-    """Explicit legacy deployment only. Pair by canonical identity, not list position."""
-    started = time.time()
+def _bounded_command(
+    command: Sequence[str],
+    timeout_s: float,
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
+) -> dict[str, Any]:
+    """Run one process group and kill it when the budget ends. Do not wait out the child."""
+    started = time.monotonic()
+    process = subprocess.Popen(
+        list(command),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        env=None if env is None else dict(env),
+        cwd=cwd,
+    )
+    killed = False
     try:
-        from get_shifts_api import get_shifts_sync
+        stdout, stderr = process.communicate(timeout=max(0.0, timeout_s))
+    except subprocess.TimeoutExpired:
+        killed = True
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = b"", b""
+    return {
+        "returncode": process.poll(),
+        "stdout": stdout or b"",
+        "stderr": stderr or b"",
+        "killed": killed,
+        "elapsed_seconds": time.monotonic() - started,
+        "pid": process.pid,
+    }
 
-        results = get_shifts_sync([smiles])
-        payload = list(results or [])
-        error_name = None
-        status = 200
-    except Exception as exc:
-        payload = None
-        error_name = type(exc).__name__
-        status = None
+
+def legacy_transport(smiles: str, timeout_s: float) -> dict[str, Any]:
+    """Explicit legacy deployment only. Pair by canonical identity, and kill the call at timeout_s."""
+    started = time.time()
+    script = (
+        "import json,sys\n"
+        "from get_shifts_api import get_shifts_sync\n"
+        "results = get_shifts_sync([sys.argv[1]])\n"
+        "sys.stdout.write(json.dumps(list(results or [])))\n"
+    )
+    outcome = _bounded_command(
+        [sys.executable, "-B", "-c", script, smiles],
+        timeout_s,
+        env=os.environ.copy(),
+        cwd=str(REPO),
+    )
+    payload = None
+    error_name = None
+    status = None
+    if outcome["killed"]:
+        error_name = "TimeoutError"
+    elif outcome["returncode"] == 0:
+        try:
+            payload = json.loads((outcome["stdout"] or b"").decode("utf-8"))
+            status = 200
+        except (UnicodeError, json.JSONDecodeError):
+            error_name = "JSONDecodeError"
+    else:
+        error_name = "CalledProcessError"
     return {
         "http_status": status,
         "error_name": error_name,
@@ -509,6 +604,7 @@ def legacy_transport(smiles: str, timeout_s: float) -> dict[str, Any]:
         "ended_at": time.time(),
         "timeout_s": timeout_s,
         "pairing": "canonical_identity",
+        "killed": outcome["killed"],
     }
 
 
@@ -560,7 +656,22 @@ def fill_selected_cache(
 
     def _one(item: tuple[str, Mapping[str, Any], int]) -> dict[str, Any]:
         smiles, task, used = item
-        timeout_s = min(request_timeout_s, max(1.0, clock.remaining()))
+        remaining = clock.remaining()
+        if remaining <= 0:
+            return {
+                "candidate_smiles": smiles,
+                "task": task,
+                "used": used,
+                "peaks": {"ok": False, "c_peaks": [], "h_peaks": []},
+                "peak_status": "missing",
+                "identity_error": None,
+                "http_status": None,
+                "error_name": "TimeoutError",
+                "parsed": False,
+                "reported_version": None,
+                "deadline": True,
+            }
+        timeout_s = min(float(request_timeout_s), remaining)
         request_id = uuid.uuid4().hex
         started = time.time()
         try:
@@ -610,15 +721,60 @@ def fill_selected_cache(
         record["parsed"] = bool(result.get("parsed"))
         return record
 
+    deadline_exceeded = False
+
+    def _bounded_wave(wave: Sequence[tuple[str, Mapping[str, Any], int]]) -> list[dict[str, Any]]:
+        nonlocal deadline_exceeded
+        records: list[Any] = [None] * len(wave)
+        errors: list[BaseException] = []
+
+        def _target(index: int, item: tuple[str, Mapping[str, Any], int]) -> None:
+            try:
+                records[index] = _one(item)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = []
+        for index, item in enumerate(wave):
+            thread = threading.Thread(target=_target, args=(index, item), name=f"step03b-predict-{index}", daemon=True)
+            thread.start()
+            threads.append(thread)
+        join_deadline = time.monotonic() + max(0.0, clock.remaining())
+        for thread in threads:
+            thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in threads) or clock.expired():
+            deadline_exceeded = True
+        if errors and not deadline_exceeded:
+            raise errors[0]
+        completed = []
+        for index, item in enumerate(wave):
+            if records[index] is not None:
+                completed.append(records[index])
+                continue
+            smiles, task, used = item
+            completed.append({
+                "candidate_smiles": smiles,
+                "task": task,
+                "used": used,
+                "peaks": {"ok": False, "c_peaks": [], "h_peaks": []},
+                "peak_status": "missing",
+                "identity_error": None,
+                "http_status": None,
+                "error_name": "TimeoutError",
+                "parsed": False,
+                "reported_version": None,
+                "deadline": True,
+            })
+        return completed
+
     while pending and total_attempts < max_attempts_total and not clock.expired():
         wave = pending[:concurrency]
         pending = pending[concurrency:]
-        records = []
-        with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            futures = [pool.submit(_one, item) for item in wave]
-            for future in as_completed(futures):
-                records.append(future.result())
+        records = _bounded_wave(wave)
         for record in records:
+            if record.get("deadline"):
+                pending.append((record["candidate_smiles"], record["task"], record["used"]))
+                continue
             total_attempts += 1
             requests.append({key: value for key, value in record.items() if key not in {"peaks", "task", "used"}})
             if record.get("reported_version") and version == "unknown":
@@ -645,6 +801,8 @@ def fill_selected_cache(
                     "http_status": record["http_status"],
                     "error_name": record["error_name"],
                 })
+        if deadline_exceeded:
+            break
     required = []
     seen_required: set[str] = set()
     for row in rows:
@@ -671,6 +829,7 @@ def fill_selected_cache(
         "backend_version": version,
         "unique_candidate_strings": len(seen_required),
         "unique_canonical_strings": len(set(canonical_ids)),
+        "deadline_exceeded": deadline_exceeded or clock.expired(),
     }
 
 
@@ -702,7 +861,7 @@ def publication_decision(
     cache_ready: bool,
     asset_ok: bool,
 ) -> dict[str, Any]:
-    """Publish a primary score only when all selected rows have a legal terminal."""
+    """A complete terminal set is only eligible for the evaluator. It is not a score."""
     if not asset_ok:
         status = "runtime_failed"
     elif not cache_ready:
@@ -722,11 +881,12 @@ def publication_decision(
     elif len(terminals) != expected:
         status = "incomplete_deadline"
     else:
-        status = "prepared_pending_independent_review"
+        status = "eligible_for_evaluation"
     return {
         "status": status,
-        "score_published": status == "prepared_pending_independent_review",
-        "smoke_complete": status == "prepared_pending_independent_review",
+        "score_published": False,
+        "smoke_complete": False,
+        "eligible_for_evaluation": status == "eligible_for_evaluation",
         "unscheduled": list(unscheduled),
         "terminal_count": len(terminals),
     }
@@ -1142,6 +1302,704 @@ def _prediction_from_terminal(result: Mapping[str, Any], run_id: str) -> dict[st
     return row
 
 
+def _fail(errors: list[dict[str, str]], code: str, detail: str) -> None:
+    errors.append({"code": code, "detail": detail})
+
+
+def verify_run_binding(config: Mapping[str, Any], config_path: Path, out: Path) -> dict[str, Any]:
+    """Re-check the prepared copy before any request or weight load. Do not repair it."""
+    out = Path(out)
+    config_path = Path(config_path)
+    errors: list[dict[str, str]] = []
+    source_sha = None
+    dataset_sha = None
+    gold_sha = None
+    config_sha = None
+    approved_sha = None
+    try:
+        approved = load_json(out / "approved_config.json")
+    except Exception as exc:
+        approved = None
+        _fail(errors, "approved_config_unreadable", f"{type(exc).__name__}: {exc}")
+    if approved is not None and canonical_json(approved) != canonical_json(config):
+        _fail(errors, "approved_config_mismatch", "run config does not match the prepared copy")
+    try:
+        effective = load_json(out / "effective_config.json")
+    except Exception as exc:
+        effective = {}
+        _fail(errors, "effective_config_unreadable", f"{type(exc).__name__}: {exc}")
+    try:
+        approved_sha = file_sha256(config_path)
+    except Exception as exc:
+        _fail(errors, "approved_config_hash_unreadable", f"{type(exc).__name__}: {exc}")
+    if approved_sha is not None and effective.get("approved_config_sha256") != approved_sha:
+        _fail(errors, "approved_config_hash_mismatch", "config file hash does not match the prepared summary")
+    source = FROZEN_DIR / "search-dev" / "model_inputs.jsonl"
+    try:
+        source_sha = file_sha256(source)
+    except Exception as exc:
+        _fail(errors, "source_unreadable", f"{type(exc).__name__}: {exc}")
+    if source_sha is not None and source_sha != config["selection"]["source_sha256"]:
+        _fail(errors, "source_hash_mismatch", source_sha)
+    try:
+        selection = load_json(out / "selection.json")
+    except Exception as exc:
+        selection = {"records": []}
+        _fail(errors, "selection_unreadable", f"{type(exc).__name__}: {exc}")
+    expected = list(config["selection"]["expected_records"])
+    got = list(selection.get("records") or [])
+    if len(got) != len(expected) or len(got) != int(config["selection"]["n"]):
+        _fail(errors, "selection_count", f"{len(got)} != {len(expected)}")
+    else:
+        seen_ids: set[str] = set()
+        for index, (row, want) in enumerate(zip(got, expected)):
+            record_id = row.get("record_id")
+            if record_id in seen_ids:
+                _fail(errors, "duplicate_selection", str(record_id))
+            if isinstance(record_id, str):
+                seen_ids.add(record_id)
+            for key in ("record_id", "pair_id", "selection_rank", "worker_slot", "selection_sha256"):
+                if row.get(key) != want.get(key):
+                    _fail(errors, "selection_identity", f"{index}:{key}")
+                    break
+    if selection.get("ordered_record_ids_sha256") != config["selection"]["ordered_record_ids_sha256"]:
+        _fail(errors, "selection_hash", "ordered record hash changed")
+    elif got and ordered_id_sha256([row.get("record_id", "") for row in got]) != config["selection"]["ordered_record_ids_sha256"]:
+        _fail(errors, "selection_hash", "recomputed ordered record hash changed")
+    prepared = None
+    try:
+        manifest = load_json(out / "dataset_manifest.json")
+        prepared, prepare_errors = prepare_dataset(manifest, out / "dataset_manifest.json")
+        if prepare_errors or prepared is None:
+            _fail(errors, "dataset_rejected", json.dumps(prepare_errors, ensure_ascii=False))
+        else:
+            dataset_sha = prepared["content_sha256"]
+            if dataset_sha != effective.get("dataset_content_sha256") or manifest.get("content_sha256") != dataset_sha:
+                _fail(errors, "dataset_hash_mismatch", str(dataset_sha))
+    except Exception as exc:
+        _fail(errors, "dataset_unreadable", f"{type(exc).__name__}: {exc}")
+    if prepared is not None:
+        try:
+            gold = load_json(out / "gold_sidecar.json")
+            gold_sha, gold_errors = check_gold_sidecar(gold, prepared)
+            if gold_errors or gold_sha != effective.get("gold_sidecar_sha256"):
+                _fail(errors, "gold_rejected", json.dumps(gold_errors, ensure_ascii=False) if gold_errors else "hash")
+        except Exception as exc:
+            _fail(errors, "gold_unreadable", f"{type(exc).__name__}: {exc}")
+    try:
+        parsed = load_config(load_json(out / "config.json"))
+        config_sha = parsed["content_sha256"]
+        if config_sha != effective.get("evaluator_config_sha256"):
+            _fail(errors, "config_hash_mismatch", config_sha)
+    except Exception as exc:
+        _fail(errors, "config_rejected", f"{type(exc).__name__}: {exc}")
+    try:
+        rows, input_errors = read_jsonl_strict(out / "model_inputs.jsonl")
+    except Exception as exc:
+        rows, input_errors = [], [{"code": "model_inputs_unreadable", "detail": f"{type(exc).__name__}: {exc}"}]
+    if input_errors:
+        _fail(errors, "model_inputs_rejected", json.dumps(input_errors, ensure_ascii=False))
+        rows = []
+    if prepared is not None and not input_errors:
+        by_id: dict[str, Mapping[str, Any]] = {}
+        for record in manifest["records"]:
+            record_id = record.get("record_id")
+            if record_id in by_id:
+                _fail(errors, "duplicate_manifest_record", str(record_id))
+            elif isinstance(record_id, str):
+                by_id[record_id] = record
+        if len(rows) != len(manifest["records"]):
+            _fail(errors, "model_inputs_count", f"{len(rows)} != {len(manifest['records'])}")
+        selection_by_id = {}
+        for row in got:
+            record_id = row.get("record_id")
+            if isinstance(record_id, str) and record_id not in selection_by_id:
+                selection_by_id[record_id] = row
+        seen: set[str] = set()
+        for row in rows:
+            try:
+                pair = require_pair_id(row.get("pair_id"))
+                record_id = require_record_id(row.get("record_id"))
+            except Exception as exc:
+                _fail(errors, "identity_rejected", f"{type(exc).__name__}: {exc}")
+                continue
+            if record_id in seen:
+                _fail(errors, "duplicate_model_input", record_id)
+                continue
+            seen.add(record_id)
+            source_row = by_id.get(record_id)
+            if source_row is None:
+                _fail(errors, "missing_manifest_row", record_id)
+                continue
+            if row.get("task") != source_row.get("task"):
+                _fail(errors, "task_mismatch", record_id)
+            _normalized, digest, task_errors = validate_task(source_row["task"])
+            if task_errors or digest != source_row.get("task_sha256"):
+                _fail(errors, "task_hash_mismatch", record_id)
+            meta = selection_by_id.get(record_id)
+            if meta is None or meta.get("pair_id") != pair:
+                _fail(errors, "pair_mapping_mismatch", record_id)
+        for record_id in by_id:
+            if record_id not in seen:
+                _fail(errors, "missing_model_input", record_id)
+    try:
+        legacy_sha = file_sha256(PREDICTION_CACHE)
+    except Exception as exc:
+        legacy_sha = None
+        _fail(errors, "legacy_cache_unreadable", f"{type(exc).__name__}: {exc}")
+    try:
+        client_sha = file_sha256(CLIENT_PATH)
+    except Exception as exc:
+        client_sha = None
+        _fail(errors, "client_unreadable", f"{type(exc).__name__}: {exc}")
+    if client_sha is not None and client_sha != EXPECTED_CLIENT_SHA:
+        _fail(errors, "client_hash_mismatch", client_sha)
+    if legacy_sha is not None and legacy_sha != LEGACY_CACHE_SHA:
+        _fail(errors, "legacy_cache_hash_mismatch", legacy_sha)
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "dependencies": {
+            "source_model_inputs_sha256": source_sha,
+            "selection_sha256": config["selection"]["ordered_record_ids_sha256"],
+            "dataset_content_sha256": dataset_sha,
+            "gold_sidecar_sha256": gold_sha if gold_sha is not None else effective.get("gold_sidecar_sha256"),
+            "evaluator_config_sha256": config_sha,
+            "approved_config_sha256": approved_sha,
+            "legacy_cache_sha256": legacy_sha,
+            "predictor_client_sha256": client_sha,
+            "code_commit": _git_head(REPO),
+        },
+    }
+
+
+def _accept_evaluation(out: Path, *, exit_code: int, expected: Mapping[str, Any]) -> dict[str, Any]:
+    """The evaluator's exit code and report decide publication. A terminal count does not."""
+    base = {"score_published": False, "smoke_complete": False, "metrics_status": None, "primary_value": None}
+    report_path = Path(out) / "evaluation_report.json"
+    if not report_path.is_file():
+        reason = "report_missing" if exit_code == 0 else "evaluator_nonzero_without_report"
+        return {**base, "status": "evaluation_failed", "reason": reason}
+    try:
+        report = load_json(report_path)
+    except Exception as exc:
+        return {**base, "status": "evaluation_failed", "reason": f"report_unreadable:{type(exc).__name__}"}
+    if not isinstance(report, dict):
+        return {**base, "status": "evaluation_failed", "reason": "report_not_object"}
+    integrity = report.get("integrity") if isinstance(report.get("integrity"), dict) else {}
+    integrity_status = integrity.get("status")
+    if integrity_status == "failed":
+        return {**base, "status": "incomplete_integrity", "reason": "integrity_failed"}
+    bindings_ok = (
+        report.get("dataset_content_sha256") == expected.get("dataset_content_sha256")
+        and report.get("config_sha256") == expected.get("config_sha256")
+        and report.get("run_id") == expected.get("run_id")
+    )
+    if exit_code != 0 or integrity_status not in {"passed", "legacy_diagnostic"} or not bindings_ok:
+        reason = "report_binding_mismatch" if not bindings_ok else "evaluator_nonzero"
+        return {**base, "status": "evaluation_failed", "reason": reason}
+    return {
+        "status": "prepared_pending_independent_review",
+        "score_published": report.get("formal_primary_published") is True,
+        "smoke_complete": True,
+        "reason": "evaluation_accepted",
+        "metrics_status": report.get("metrics_status"),
+        "primary_value": report.get("primary_value"),
+    }
+
+
+def recover_generation_evidence(events_path: Path) -> dict[str, Any]:
+    """Read assistant text from the event file. Unobserved token counts stay null."""
+    texts: list[str] = []
+    tool_events: list[dict[str, Any]] = []
+    starts = 0
+    ends = 0
+    complete: list[int] = []
+    path = Path(events_path)
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            stage = event.get("stage")
+            if stage == "model_generate_start":
+                starts += 1
+            elif stage == "model_generate_end":
+                ends += 1
+                new_tokens = event.get("new_tokens")
+                if isinstance(new_tokens, int) and not isinstance(new_tokens, bool):
+                    complete.append(new_tokens)
+                if isinstance(event.get("raw_assistant_text"), str):
+                    texts.append(event["raw_assistant_text"])
+            elif stage in {"tool_execute_start", "tool_execute_end"}:
+                tool_events.append({
+                    "stage": stage,
+                    "name": event.get("name"),
+                    "arguments": event.get("arguments"),
+                    "response_text": event.get("response_text"),
+                })
+    observed = starts > 0 and starts == ends == len(complete)
+    return {
+        "raw_assistant_texts": texts,
+        "tool_events": tool_events,
+        "tokens": sum(complete) if observed else None,
+        "generate_starts": starts,
+        "generate_ends": ends,
+    }
+
+
+def generation_end_record(tokenizer: Any, output_row: Any, prompt_len: int) -> dict[str, Any]:
+    """Decode the assistant text at the moment generation returns."""
+    ids = output_row.tolist() if hasattr(output_row, "tolist") else list(output_row)
+    text = tokenizer.decode(ids, skip_special_tokens=False)
+    return {
+        "stage": "model_generate_end",
+        "prompt_tokens": prompt_len,
+        "new_tokens": len(ids),
+        "raw_assistant_text": text,
+    }
+
+
+def index_saved_responses(run_dir: Path) -> dict[str, Any]:
+    """Re-check saved predictor files. This does not send a request or rewrite the run."""
+    run_dir = Path(run_dir)
+    requests = []
+    for line in (run_dir / "predictor_requests.jsonl").read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            requests.append(json.loads(line))
+    tasks = {}
+    rows, input_errors = read_jsonl_strict(run_dir / "model_inputs.jsonl")
+    for row in rows:
+        smiles = row.get("task", {}).get("candidate_smiles")
+        if isinstance(smiles, str):
+            tasks[smiles] = row["task"]
+    endpoint = load_json(run_dir / "predictor_endpoint.json")
+    canonical = _predictor()._canonical
+    indexed = []
+    for request in requests:
+        path = Path(request["response_path"])
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        item = {
+            "candidate_smiles": request.get("candidate_smiles"),
+            "attempt": request.get("attempt"),
+            "http_status": request.get("http_status"),
+            "response_sha256": digest,
+            "recorded_response_sha256": request.get("response_sha256"),
+            "sha_matches_record": digest == request.get("response_sha256"),
+            "source_path": str(path),
+            "params": request.get("params"),
+            "started_at": request.get("started_at"),
+            "ended_at": request.get("ended_at"),
+        }
+        if request.get("http_status") != 200:
+            item["reusable"] = False
+            item["body_kind"] = "non_json"
+            indexed.append(item)
+            continue
+        try:
+            payload = loads_strict(raw.decode("utf-8"))
+        except Exception as exc:
+            item["reusable"] = False
+            item["parse_error"] = f"{type(exc).__name__}: {exc}"
+            indexed.append(item)
+            continue
+        bound, identity_error = response_identity(payload, request["candidate_smiles"], canonical)
+        peaks = peaks_from_payload(bound) if isinstance(bound, Mapping) and identity_error is None else None
+        task = tasks.get(request["candidate_smiles"])
+        peak_status = classify_prediction(peaks, task) if task is not None else "missing_task"
+        params = request.get("params") or {}
+        conditions_ok = (
+            isinstance(payload, dict)
+            and payload.get("solvent") == "CDCl3"
+            and payload.get("mhz_h") == 400.0
+            and params.get("solvent") == "CDCl3"
+            and params.get("mhz_h") == 400.0
+        )
+        item.update({
+            "identity_error": identity_error,
+            "peak_status": peak_status,
+            "conditions_ok": conditions_ok,
+            "client_sha256": endpoint.get("client_sha256"),
+            "client_sha_matches_approved": endpoint.get("client_sha256") == EXPECTED_CLIENT_SHA,
+            "reusable": bool(
+                identity_error is None
+                and peak_status == "success"
+                and conditions_ok
+                and digest == request.get("response_sha256")
+                and endpoint.get("client_sha256") == EXPECTED_CLIENT_SHA
+            ),
+        })
+        indexed.append(item)
+    by_candidate: dict[str, list[dict[str, Any]]] = {}
+    for item in indexed:
+        by_candidate.setdefault(item["candidate_smiles"], []).append(item)
+    reusable = sorted(smiles for smiles, items in by_candidate.items() if any(item.get("reusable") for item in items))
+    unresolved = sorted(smiles for smiles, items in by_candidate.items() if not any(item.get("reusable") for item in items))
+    return {
+        "run_dir": str(run_dir),
+        "requests": len(requests),
+        "model_input_errors": input_errors,
+        "responses": indexed,
+        "reusable_candidates": reusable,
+        "unresolved_candidates": unresolved,
+        "frozen_complete_cache": False,
+        "requests_sent": 0,
+    }
+
+
+def _fail(errors: list[dict[str, str]], code: str, detail: str) -> None:
+    errors.append({"code": code, "detail": detail})
+
+
+def verify_run_binding(config: Mapping[str, Any], config_path: Path, out: Path) -> dict[str, Any]:
+    """Re-check the prepared copy before any request or weight load. Do not repair it."""
+    out = Path(out)
+    config_path = Path(config_path)
+    errors: list[dict[str, str]] = []
+    source_sha = None
+    dataset_sha = None
+    gold_sha = None
+    config_sha = None
+    approved_sha = None
+    try:
+        approved = load_json(out / "approved_config.json")
+    except Exception as exc:
+        approved = None
+        _fail(errors, "approved_config_unreadable", f"{type(exc).__name__}: {exc}")
+    if approved is not None and canonical_json(approved) != canonical_json(config):
+        _fail(errors, "approved_config_mismatch", "run config does not match the prepared copy")
+    try:
+        effective = load_json(out / "effective_config.json")
+    except Exception as exc:
+        effective = {}
+        _fail(errors, "effective_config_unreadable", f"{type(exc).__name__}: {exc}")
+    try:
+        approved_sha = file_sha256(config_path)
+    except Exception as exc:
+        _fail(errors, "approved_config_hash_unreadable", f"{type(exc).__name__}: {exc}")
+    if approved_sha is not None and effective.get("approved_config_sha256") != approved_sha:
+        _fail(errors, "approved_config_hash_mismatch", "config file hash does not match the prepared summary")
+    source = FROZEN_DIR / "search-dev" / "model_inputs.jsonl"
+    try:
+        source_sha = file_sha256(source)
+    except Exception as exc:
+        _fail(errors, "source_unreadable", f"{type(exc).__name__}: {exc}")
+    if source_sha is not None and source_sha != config["selection"]["source_sha256"]:
+        _fail(errors, "source_hash_mismatch", source_sha)
+    try:
+        selection = load_json(out / "selection.json")
+    except Exception as exc:
+        selection = {"records": []}
+        _fail(errors, "selection_unreadable", f"{type(exc).__name__}: {exc}")
+    expected = list(config["selection"]["expected_records"])
+    got = list(selection.get("records") or [])
+    if len(got) != len(expected) or len(got) != int(config["selection"]["n"]):
+        _fail(errors, "selection_count", f"{len(got)} != {len(expected)}")
+    else:
+        seen_ids: set[str] = set()
+        for index, (row, want) in enumerate(zip(got, expected)):
+            record_id = row.get("record_id")
+            if record_id in seen_ids:
+                _fail(errors, "duplicate_selection", str(record_id))
+            if isinstance(record_id, str):
+                seen_ids.add(record_id)
+            for key in ("record_id", "pair_id", "selection_rank", "worker_slot", "selection_sha256"):
+                if row.get(key) != want.get(key):
+                    _fail(errors, "selection_identity", f"{index}:{key}")
+                    break
+    if selection.get("ordered_record_ids_sha256") != config["selection"]["ordered_record_ids_sha256"]:
+        _fail(errors, "selection_hash", "ordered record hash changed")
+    elif got and ordered_id_sha256([row.get("record_id", "") for row in got]) != config["selection"]["ordered_record_ids_sha256"]:
+        _fail(errors, "selection_hash", "recomputed ordered record hash changed")
+    prepared = None
+    try:
+        manifest = load_json(out / "dataset_manifest.json")
+        prepared, prepare_errors = prepare_dataset(manifest, out / "dataset_manifest.json")
+        if prepare_errors or prepared is None:
+            _fail(errors, "dataset_rejected", json.dumps(prepare_errors, ensure_ascii=False))
+        else:
+            dataset_sha = prepared["content_sha256"]
+            if dataset_sha != effective.get("dataset_content_sha256") or manifest.get("content_sha256") != dataset_sha:
+                _fail(errors, "dataset_hash_mismatch", str(dataset_sha))
+    except Exception as exc:
+        _fail(errors, "dataset_unreadable", f"{type(exc).__name__}: {exc}")
+    if prepared is not None:
+        try:
+            gold = load_json(out / "gold_sidecar.json")
+            gold_sha, gold_errors = check_gold_sidecar(gold, prepared)
+            if gold_errors or gold_sha != effective.get("gold_sidecar_sha256"):
+                _fail(errors, "gold_rejected", json.dumps(gold_errors, ensure_ascii=False) if gold_errors else "hash")
+        except Exception as exc:
+            _fail(errors, "gold_unreadable", f"{type(exc).__name__}: {exc}")
+    try:
+        parsed = load_config(load_json(out / "config.json"))
+        config_sha = parsed["content_sha256"]
+        if config_sha != effective.get("evaluator_config_sha256"):
+            _fail(errors, "config_hash_mismatch", config_sha)
+    except Exception as exc:
+        _fail(errors, "config_rejected", f"{type(exc).__name__}: {exc}")
+    try:
+        rows, input_errors = read_jsonl_strict(out / "model_inputs.jsonl")
+    except Exception as exc:
+        rows, input_errors = [], [{"code": "model_inputs_unreadable", "detail": f"{type(exc).__name__}: {exc}"}]
+    if input_errors:
+        _fail(errors, "model_inputs_rejected", json.dumps(input_errors, ensure_ascii=False))
+        rows = []
+    if prepared is not None and not input_errors:
+        by_id: dict[str, Mapping[str, Any]] = {}
+        for record in manifest["records"]:
+            record_id = record.get("record_id")
+            if record_id in by_id:
+                _fail(errors, "duplicate_manifest_record", str(record_id))
+            elif isinstance(record_id, str):
+                by_id[record_id] = record
+        if len(rows) != len(manifest["records"]):
+            _fail(errors, "model_inputs_count", f"{len(rows)} != {len(manifest['records'])}")
+        selection_by_id = {}
+        for row in got:
+            record_id = row.get("record_id")
+            if isinstance(record_id, str) and record_id not in selection_by_id:
+                selection_by_id[record_id] = row
+        seen: set[str] = set()
+        for row in rows:
+            try:
+                pair = require_pair_id(row.get("pair_id"))
+                record_id = require_record_id(row.get("record_id"))
+            except Exception as exc:
+                _fail(errors, "identity_rejected", f"{type(exc).__name__}: {exc}")
+                continue
+            if record_id in seen:
+                _fail(errors, "duplicate_model_input", record_id)
+                continue
+            seen.add(record_id)
+            source_row = by_id.get(record_id)
+            if source_row is None:
+                _fail(errors, "missing_manifest_row", record_id)
+                continue
+            if row.get("task") != source_row.get("task"):
+                _fail(errors, "task_mismatch", record_id)
+            _normalized, digest, task_errors = validate_task(source_row["task"])
+            if task_errors or digest != source_row.get("task_sha256"):
+                _fail(errors, "task_hash_mismatch", record_id)
+            meta = selection_by_id.get(record_id)
+            if meta is None or meta.get("pair_id") != pair:
+                _fail(errors, "pair_mapping_mismatch", record_id)
+        for record_id in by_id:
+            if record_id not in seen:
+                _fail(errors, "missing_model_input", record_id)
+    try:
+        legacy_sha = file_sha256(PREDICTION_CACHE)
+    except Exception as exc:
+        legacy_sha = None
+        _fail(errors, "legacy_cache_unreadable", f"{type(exc).__name__}: {exc}")
+    try:
+        client_sha = file_sha256(CLIENT_PATH)
+    except Exception as exc:
+        client_sha = None
+        _fail(errors, "client_unreadable", f"{type(exc).__name__}: {exc}")
+    if client_sha is not None and client_sha != EXPECTED_CLIENT_SHA:
+        _fail(errors, "client_hash_mismatch", client_sha)
+    if legacy_sha is not None and legacy_sha != LEGACY_CACHE_SHA:
+        _fail(errors, "legacy_cache_hash_mismatch", legacy_sha)
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "dependencies": {
+            "source_model_inputs_sha256": source_sha,
+            "selection_sha256": config["selection"]["ordered_record_ids_sha256"],
+            "dataset_content_sha256": dataset_sha,
+            "gold_sidecar_sha256": gold_sha if gold_sha is not None else effective.get("gold_sidecar_sha256"),
+            "evaluator_config_sha256": config_sha,
+            "approved_config_sha256": approved_sha,
+            "legacy_cache_sha256": legacy_sha,
+            "predictor_client_sha256": client_sha,
+            "code_commit": _git_head(REPO),
+        },
+    }
+
+
+def _accept_evaluation(out: Path, *, exit_code: int, expected: Mapping[str, Any]) -> dict[str, Any]:
+    """The evaluator's exit code and report decide publication. A terminal count does not."""
+    base = {"score_published": False, "smoke_complete": False, "metrics_status": None, "primary_value": None}
+    report_path = Path(out) / "evaluation_report.json"
+    if not report_path.is_file():
+        reason = "report_missing" if exit_code == 0 else "evaluator_nonzero_without_report"
+        return {**base, "status": "evaluation_failed", "reason": reason}
+    try:
+        report = load_json(report_path)
+    except Exception as exc:
+        return {**base, "status": "evaluation_failed", "reason": f"report_unreadable:{type(exc).__name__}"}
+    if not isinstance(report, dict):
+        return {**base, "status": "evaluation_failed", "reason": "report_not_object"}
+    integrity = report.get("integrity") if isinstance(report.get("integrity"), dict) else {}
+    integrity_status = integrity.get("status")
+    if integrity_status == "failed":
+        return {**base, "status": "incomplete_integrity", "reason": "integrity_failed"}
+    bindings_ok = (
+        report.get("dataset_content_sha256") == expected.get("dataset_content_sha256")
+        and report.get("config_sha256") == expected.get("config_sha256")
+        and report.get("run_id") == expected.get("run_id")
+    )
+    if exit_code != 0 or integrity_status not in {"passed", "legacy_diagnostic"} or not bindings_ok:
+        reason = "report_binding_mismatch" if not bindings_ok else "evaluator_nonzero"
+        return {**base, "status": "evaluation_failed", "reason": reason}
+    return {
+        "status": "prepared_pending_independent_review",
+        "score_published": report.get("formal_primary_published") is True,
+        "smoke_complete": True,
+        "reason": "evaluation_accepted",
+        "metrics_status": report.get("metrics_status"),
+        "primary_value": report.get("primary_value"),
+    }
+
+
+def recover_generation_evidence(events_path: Path) -> dict[str, Any]:
+    """Read assistant text from the event file. Unobserved token counts stay null."""
+    texts: list[str] = []
+    tool_events: list[dict[str, Any]] = []
+    starts = 0
+    ends = 0
+    complete: list[int] = []
+    path = Path(events_path)
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            stage = event.get("stage")
+            if stage == "model_generate_start":
+                starts += 1
+            elif stage == "model_generate_end":
+                ends += 1
+                new_tokens = event.get("new_tokens")
+                if isinstance(new_tokens, int) and not isinstance(new_tokens, bool):
+                    complete.append(new_tokens)
+                if isinstance(event.get("raw_assistant_text"), str):
+                    texts.append(event["raw_assistant_text"])
+            elif stage in {"tool_execute_start", "tool_execute_end"}:
+                tool_events.append({
+                    "stage": stage,
+                    "name": event.get("name"),
+                    "arguments": event.get("arguments"),
+                    "response_text": event.get("response_text"),
+                })
+    observed = starts > 0 and starts == ends == len(complete)
+    return {
+        "raw_assistant_texts": texts,
+        "tool_events": tool_events,
+        "tokens": sum(complete) if observed else None,
+        "generate_starts": starts,
+        "generate_ends": ends,
+    }
+
+
+def generation_end_record(tokenizer: Any, output_row: Any, prompt_len: int) -> dict[str, Any]:
+    """Decode the assistant text at the moment generation returns."""
+    ids = output_row.tolist() if hasattr(output_row, "tolist") else list(output_row)
+    text = tokenizer.decode(ids, skip_special_tokens=False)
+    return {
+        "stage": "model_generate_end",
+        "prompt_tokens": prompt_len,
+        "new_tokens": len(ids),
+        "raw_assistant_text": text,
+    }
+
+
+def index_saved_responses(run_dir: Path) -> dict[str, Any]:
+    """Re-check saved predictor files. This does not send a request or rewrite the run."""
+    run_dir = Path(run_dir)
+    requests = []
+    for line in (run_dir / "predictor_requests.jsonl").read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            requests.append(json.loads(line))
+    tasks = {}
+    rows, input_errors = read_jsonl_strict(run_dir / "model_inputs.jsonl")
+    for row in rows:
+        smiles = row.get("task", {}).get("candidate_smiles")
+        if isinstance(smiles, str):
+            tasks[smiles] = row["task"]
+    endpoint = load_json(run_dir / "predictor_endpoint.json")
+    canonical = _predictor()._canonical
+    indexed = []
+    for request in requests:
+        path = Path(request["response_path"])
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        item = {
+            "candidate_smiles": request.get("candidate_smiles"),
+            "attempt": request.get("attempt"),
+            "http_status": request.get("http_status"),
+            "response_sha256": digest,
+            "recorded_response_sha256": request.get("response_sha256"),
+            "sha_matches_record": digest == request.get("response_sha256"),
+            "source_path": str(path),
+            "params": request.get("params"),
+            "started_at": request.get("started_at"),
+            "ended_at": request.get("ended_at"),
+        }
+        if request.get("http_status") != 200:
+            item["reusable"] = False
+            item["body_kind"] = "non_json"
+            indexed.append(item)
+            continue
+        try:
+            payload = loads_strict(raw.decode("utf-8"))
+        except Exception as exc:
+            item["reusable"] = False
+            item["parse_error"] = f"{type(exc).__name__}: {exc}"
+            indexed.append(item)
+            continue
+        bound, identity_error = response_identity(payload, request["candidate_smiles"], canonical)
+        peaks = peaks_from_payload(bound) if isinstance(bound, Mapping) and identity_error is None else None
+        task = tasks.get(request["candidate_smiles"])
+        peak_status = classify_prediction(peaks, task) if task is not None else "missing_task"
+        params = request.get("params") or {}
+        conditions_ok = (
+            isinstance(payload, dict)
+            and payload.get("solvent") == "CDCl3"
+            and payload.get("mhz_h") == 400.0
+            and params.get("solvent") == "CDCl3"
+            and params.get("mhz_h") == 400.0
+        )
+        item.update({
+            "identity_error": identity_error,
+            "peak_status": peak_status,
+            "conditions_ok": conditions_ok,
+            "client_sha256": endpoint.get("client_sha256"),
+            "client_sha_matches_approved": endpoint.get("client_sha256") == EXPECTED_CLIENT_SHA,
+            "reusable": bool(
+                identity_error is None
+                and peak_status == "success"
+                and conditions_ok
+                and digest == request.get("response_sha256")
+                and endpoint.get("client_sha256") == EXPECTED_CLIENT_SHA
+            ),
+        })
+        indexed.append(item)
+    by_candidate: dict[str, list[dict[str, Any]]] = {}
+    for item in indexed:
+        by_candidate.setdefault(item["candidate_smiles"], []).append(item)
+    reusable = sorted(smiles for smiles, items in by_candidate.items() if any(item.get("reusable") for item in items))
+    unresolved = sorted(smiles for smiles, items in by_candidate.items() if not any(item.get("reusable") for item in items))
+    return {
+        "run_dir": str(run_dir),
+        "requests": len(requests),
+        "model_input_errors": input_errors,
+        "responses": indexed,
+        "reusable_candidates": reusable,
+        "unresolved_candidates": unresolved,
+        "frozen_complete_cache": False,
+        "requests_sent": 0,
+    }
+
+
 def run(config_path: Path, out: Path) -> int:
     out = Path(out)
     if (out / "run_started.json").exists():
@@ -1169,6 +2027,7 @@ def run(config_path: Path, out: Path) -> int:
         "real_inference_ready": False,
         "run_executed": False,
         "smoke_complete": False,
+        "score_published": False,
         "cache_prepared": False,
         "model_loaded": False,
     }
@@ -1176,10 +2035,12 @@ def run(config_path: Path, out: Path) -> int:
     poll = _start_gpu_poll(out)
     code = 2
     try:
-        code = _run_body(config, out, clock, status)
+        code = _run_body(config, out, clock, status, config_path)
     except Exception as exc:
         status["status"] = "runtime_failed"
         status["error"] = f"{type(exc).__name__}: {exc}"
+        status["score_published"] = False
+        status["smoke_complete"] = False
         dump_json(out / "status.json", status)
         print(status["error"])
         code = 2
@@ -1191,13 +2052,33 @@ def run(config_path: Path, out: Path) -> int:
             "kernel_active_time": False,
         })
         try:
+            recorded = load_json(out / "run_clock.json") if (out / "run_clock.json").is_file() else {}
+            recorded["monotonic_start"] = clock.start
+            recorded["monotonic_end"] = time.monotonic()
+            recorded["elapsed_seconds"] = recorded["monotonic_end"] - clock.start
+            recorded["budget_extended"] = False
+            dump_json(out / "run_clock.json", recorded)
+        except Exception as exc:
+            print(f"run clock update failed: {type(exc).__name__}: {exc}")
+        try:
             summarize(out)
         except Exception as exc:
             print(f"summarize failed: {type(exc).__name__}: {exc}")
     return code
 
 
-def _run_body(config: Mapping[str, Any], out: Path, clock: RunClock, status: dict[str, Any]) -> int:
+def _run_body(config: Mapping[str, Any], out: Path, clock: RunClock, status: dict[str, Any], config_path: Path) -> int:
+    binding = verify_run_binding(config, config_path, out)
+    dump_json(out / "binding_report.json", binding)
+    if not binding["ok"]:
+        status["status"] = "incomplete_integrity"
+        status["reason"] = "binding_mismatch"
+        status["score_published"] = False
+        status["smoke_complete"] = False
+        status["real_inference_ready"] = False
+        status["run_executed"] = False
+        dump_json(out / "status.json", status)
+        return 2
     rows, errors = _read_inputs(out / "model_inputs.jsonl")
     if errors:
         status["status"] = "incomplete_integrity"
@@ -1216,6 +2097,8 @@ def _run_body(config: Mapping[str, Any], out: Path, clock: RunClock, status: dic
     if len(gpus) != 8 or not assets["ok"]:
         status["status"] = "runtime_failed"
         status["reason"] = "asset_or_gpu_mismatch" if assets["ok"] else "asset_mismatch"
+        status["score_published"] = False
+        status["smoke_complete"] = False
         dump_json(out / "status.json", status)
         return 2
     predictor = describe_predictor()
@@ -1301,39 +2184,138 @@ def _worker_command(slot_dir: Path, gpu: Mapping[str, str]) -> tuple[list[str], 
     return command, env
 
 
-def _run_workers(config, out: Path, clock: RunClock, status: dict[str, Any], ordered, gpus, cache_manifest) -> int:
+def _spawn_real_worker(slot_dir: Path, gpu: Mapping[str, str]) -> subprocess.Popen:
+    command, env = _worker_command(slot_dir, gpu)
+    log_name = "worker_restart.log" if (slot_dir / "worker.log").exists() else "worker.log"
+    return run_owned_worker(command, env, slot_dir / log_name)
+
+
+def _run_workers(
+    config,
+    out: Path,
+    clock: RunClock,
+    status: dict[str, Any],
+    ordered,
+    gpus,
+    cache_manifest,
+    spawn_worker: Callable[..., subprocess.Popen] | None = None,
+) -> int:
+    lifecycle: dict[str, Any] = {
+        "monotonic_start": time.monotonic(),
+        "deadline_reason": None,
+        "created_pids": [],
+        "cleanup_overrun_seconds": None,
+        "budget_extended": False,
+        "compute_budget_seconds": clock.seconds,
+    }
+    out.mkdir(parents=True, exist_ok=True)
     workers: dict[int, dict[str, Any]] = {}
+    spawn = spawn_worker or _spawn_real_worker
+    code = 2
+    try:
+        code = _schedule_workers(config, out, clock, status, ordered, gpus, cache_manifest, workers, lifecycle, spawn)
+    except Exception as exc:
+        lifecycle["deadline_reason"] = lifecycle.get("deadline_reason") or "exception"
+        status["status"] = "runtime_failed"
+        status["error"] = f"{type(exc).__name__}: {exc}"
+        status["score_published"] = False
+        status["smoke_complete"] = False
+        status["real_inference_ready"] = False
+        dump_json(out / "status.json", status)
+        code = 2
+    finally:
+        extra = _stop_workers(workers, out)
+        previous = float(lifecycle.get("cleanup_overrun_seconds") or 0.0)
+        lifecycle["cleanup_overrun_seconds"] = previous + extra
+        lifecycle["monotonic_end"] = time.monotonic()
+        lifecycle["elapsed_seconds"] = lifecycle["monotonic_end"] - lifecycle["monotonic_start"]
+        lifecycle["created_pids"] = [
+            {"slot": slot, "pid": workers[slot]["process"].pid}
+            for slot in sorted(workers)
+            if workers[slot].get("process") is not None
+        ]
+        lifecycle["unscheduled_not_fabricated"] = True
+        dump_json(out / "worker_lifecycle.json", lifecycle)
+    return code
+
+
+def _schedule_workers(
+    config,
+    out: Path,
+    clock: RunClock,
+    status: dict[str, Any],
+    ordered,
+    gpus,
+    cache_manifest,
+    workers: dict[int, dict[str, Any]],
+    lifecycle: dict[str, Any],
+    spawn_worker: Callable[..., subprocess.Popen],
+) -> int:
     inventory = {row["index"]: row for row in gpus}
+
+    def _stop_before_inference(reason: str) -> int:
+        lifecycle["deadline_reason"] = reason
+        retained = retain_started(ordered, set())
+        dump_json(out / "unscheduled.json", retained)
+        ready_rows = []
+        for slot in sorted(workers):
+            ready = workers[slot].get("ready")
+            if isinstance(ready, dict):
+                ready_rows.append(ready)
+        dump_json(out / "worker_ready.json", {"workers": ready_rows, "slots_created": sorted(workers)})
+        deadline = reason in {"before_load", "during_load", "after_partial_ready"} or clock.expired()
+        status["status"] = "incomplete_deadline" if deadline else "runtime_failed"
+        status["reason"] = reason
+        status["run_executed"] = False
+        status["model_loaded"] = False
+        status["score_published"] = False
+        status["smoke_complete"] = False
+        status["real_inference_ready"] = False
+        dump_json(out / "status.json", status)
+        return 2
+
     load_slots = list(range(8))
     started_load = 0
     while started_load < 8 and not clock.expired():
         batch = load_slots[started_load:started_load + int(config["gpu"]["model_load_concurrency"])]
-        processes = []
+        spawned = []
         for slot in batch:
+            if clock.expired():
+                break
             slot_dir = out / "workers" / f"slot_{slot}"
             slot_dir.mkdir(parents=True, exist_ok=True)
-            command, env = _worker_command(slot_dir, inventory[str(slot)])
-            process = run_owned_worker(command, env, slot_dir / "worker.log")
+            process = spawn_worker(slot_dir, inventory[str(slot)])
             workers[slot] = {"process": process, "slot_dir": slot_dir, "ready": None}
-            processes.append(slot)
-        for slot in processes:
+            spawned.append(slot)
+        if not spawned:
+            break
+        for slot in spawned:
             ready = _wait_ready(workers[slot]["slot_dir"], workers[slot]["process"], clock)
             workers[slot]["ready"] = ready
-            if ready is None or workers[slot]["process"].poll() is not None and ready is None:
-                _stop_workers(workers, out)
-                status["status"] = "runtime_failed"
-                status["reason"] = "model_load_failed"
-                status["run_executed"] = True
-                dump_json(out / "status.json", status)
-                return 2
-        started_load += len(batch)
+            if ready is None:
+                return _stop_before_inference("during_load" if clock.expired() else "model_load_failed")
+        started_load += len(spawned)
+        if len(spawned) < len(batch):
+            break
+    if len(workers) < 8 or any(workers[slot].get("ready") is None for slot in workers) or clock.expired():
+        if not workers:
+            reason = "before_load"
+        elif all(workers[slot].get("ready") is not None for slot in workers):
+            reason = "after_partial_ready"
+        elif clock.expired():
+            reason = "during_load"
+        else:
+            reason = "model_load_failed"
+        return _stop_before_inference(reason)
     ready_files = [workers[slot]["ready"] for slot in range(8)]
-    dump_json(out / "worker_ready.json", {"workers": ready_files})
+    dump_json(out / "worker_ready.json", {"workers": ready_files, "slots_created": list(range(8))})
     if not model_loaded_from_evidence(ready_files):
-        _stop_workers(workers, out)
         status["status"] = "runtime_failed"
         status["reason"] = "model_evidence_incomplete"
-        status["run_executed"] = True
+        status["run_executed"] = False
+        status["model_loaded"] = False
+        status["score_published"] = False
+        status["smoke_complete"] = False
         dump_json(out / "status.json", status)
         return 2
     status["model_loaded"] = True
@@ -1367,6 +2349,9 @@ def _run_workers(config, out: Path, clock: RunClock, status: dict[str, Any], ord
                 terminals.append(prediction)
 
     def _missing_result(job: Mapping[str, Any], reason: str) -> dict[str, Any]:
+        rank = job["row"]["selection_rank"]
+        events_path = job["result_path"].with_name(f"events_{rank}.jsonl")
+        evidence = recover_generation_evidence(events_path)
         return {
             "pair_id": job["row"]["pair_id"],
             "record_id": job["row"]["record_id"],
@@ -1376,8 +2361,13 @@ def _run_workers(config, out: Path, clock: RunClock, status: dict[str, Any], ord
             "unclassified": reason not in {"timeout", "job_deadline"},
             "integrity": False,
             "raw_final_text": None,
+            "raw_assistant_texts": evidence["raw_assistant_texts"],
+            "tool_events": evidence["tool_events"],
             "observed_task_sha256": None,
-            "tokens": None,
+            "tokens": None if evidence["generate_starts"] != evidence["generate_ends"] else evidence["tokens"],
+            "generate_starts": evidence["generate_starts"],
+            "generate_ends": evidence["generate_ends"],
+            "events_path": str(events_path),
             "elapsed_seconds": time.monotonic() - job["started"],
             "watchdog": {"terminated": True, "reason": reason},
         }
@@ -1389,8 +2379,7 @@ def _run_workers(config, out: Path, clock: RunClock, status: dict[str, Any], ord
         ready_path = slot_dir / "ready.json"
         if ready_path.exists():
             ready_path.unlink()
-        command, env = _worker_command(slot_dir, inventory[str(slot)])
-        workers[slot]["process"] = run_owned_worker(command, env, slot_dir / "worker_restart.log")
+        workers[slot]["process"] = spawn_worker(slot_dir, inventory[str(slot)])
         workers[slot]["restart_failed"] = False
         reloading.add(slot)
 
@@ -1448,6 +2437,7 @@ def _run_workers(config, out: Path, clock: RunClock, status: dict[str, Any], ord
         _launch(slot)
     while True:
         if clock.expired():
+            lifecycle["deadline_reason"] = lifecycle.get("deadline_reason") or "during_inference"
             for slot, job in list(inflight.items()):
                 _kill_slot(slot)
                 if not job["result_path"].is_file():
@@ -1482,7 +2472,8 @@ def _run_workers(config, out: Path, clock: RunClock, status: dict[str, Any], ord
             break
         if not finished and not launched:
             time.sleep(0.05)
-    _stop_workers(workers, out)
+    if lifecycle.get("deadline_reason") is None and clock.expired():
+        lifecycle["deadline_reason"] = "during_inference"
     retained = retain_started(ordered, started_ids)
     decision = publication_decision(
         expected=len(ordered),
@@ -1495,60 +2486,77 @@ def _run_workers(config, out: Path, clock: RunClock, status: dict[str, Any], ord
         asset_ok=True,
     )
     dump_json(out / "unscheduled.json", retained)
-    if decision["score_published"]:
-        merged = merge_prediction_rows(terminals)
-        dump_json(out / "predictions.json", {
-            "schema_version": PREDICTION_SCHEMA,
-            "profile": "standalone",
-            "run_id": run_id,
-            "official_c0_run": False,
-            "predictions": merged,
-        })
-        detail = {
-            "profile": A0_PROFILE,
-            "weights": str(A0_ROOT),
-            "cache_sha256": cache_manifest["sha256"],
-            "dataset_content_sha256": load_json(out / "effective_config.json")["dataset_content_sha256"],
-            "generation": config["model"]["generation"],
-            "tool_names": list(TOOL_NAMES),
-        }
-        version = "a0smoke." + sha256_text(canonical_json(detail))[:20]
-        if EVALUATED_VERSION_RE.fullmatch(version) is None:
-            raise RuntimeError("evaluated_version does not match the evaluator pattern")
-        prepared = load_json(out / "dataset_manifest.json")
-        gold = load_json(out / "gold_sidecar.json")
-        parsed_config = load_config(load_json(out / "config.json"))
-        dump_json(out / "evaluated_version_detail.json", detail)
-        dump_json(out / "run_manifest.json", {
-            "schema_version": RUN_SCHEMA,
-            "run_id": run_id,
-            "dataset_id": prepared["dataset_id"],
-            "dataset_content_sha256": prepared["content_sha256"],
-            "gold_sidecar_sha256": gold["content_sha256"],
-            "evaluated_version": version,
-            "evaluated_version_detail_sha256": sha256_text(canonical_json(detail)),
-            "evaluator_version": EVALUATOR_VERSION,
-            "config_sha256": parsed_config["content_sha256"],
-            "pair_to_record": {str(row["pair_id"]): row["record_id"] for row in ordered},
-            "official_baseline_run": False,
-            "not_an_official_c0_run": True,
-            "purpose": "step_03b_real_smoke",
-            "c0_executed": False,
-            "model_loaded": True,
-            "synthetic": False,
-            "backend": "real",
-            "inference_remote_requests": 0,
-        })
-        evaluate_directory(out)
-    else:
-        dump_json(out / "partial_terminals.json", {"terminals": terminals, "decision": decision})
-    status.update(decision)
     status["run_id"] = run_id
     status["real_inference_ready"] = True
     status["run_executed"] = True
     status["cache_sha256"] = cache_manifest["sha256"]
+    if not decision.get("eligible_for_evaluation"):
+        dump_json(out / "partial_terminals.json", {"terminals": terminals, "decision": decision})
+        status["status"] = decision["status"]
+        status["score_published"] = False
+        status["smoke_complete"] = False
+        status["unscheduled"] = decision["unscheduled"]
+        status["terminal_count"] = decision["terminal_count"]
+        dump_json(out / "status.json", status)
+        return 2
+    merged = merge_prediction_rows(terminals)
+    dump_json(out / "predictions.json", {
+        "schema_version": PREDICTION_SCHEMA,
+        "profile": "standalone",
+        "run_id": run_id,
+        "official_c0_run": False,
+        "predictions": merged,
+    })
+    detail = {
+        "profile": A0_PROFILE,
+        "weights": str(A0_ROOT),
+        "cache_sha256": cache_manifest["sha256"],
+        "dataset_content_sha256": load_json(out / "effective_config.json")["dataset_content_sha256"],
+        "generation": config["model"]["generation"],
+        "tool_names": list(TOOL_NAMES),
+    }
+    version = "a0smoke." + sha256_text(canonical_json(detail))[:20]
+    if EVALUATED_VERSION_RE.fullmatch(version) is None:
+        raise RuntimeError("evaluated_version does not match the evaluator pattern")
+    prepared = load_json(out / "dataset_manifest.json")
+    gold = load_json(out / "gold_sidecar.json")
+    parsed_config = load_config(load_json(out / "config.json"))
+    dump_json(out / "evaluated_version_detail.json", detail)
+    dump_json(out / "run_manifest.json", {
+        "schema_version": RUN_SCHEMA,
+        "run_id": run_id,
+        "dataset_id": prepared["dataset_id"],
+        "dataset_content_sha256": prepared["content_sha256"],
+        "gold_sidecar_sha256": gold["content_sha256"],
+        "evaluated_version": version,
+        "evaluated_version_detail_sha256": sha256_text(canonical_json(detail)),
+        "evaluator_version": EVALUATOR_VERSION,
+        "config_sha256": parsed_config["content_sha256"],
+        "pair_to_record": {str(row["pair_id"]): row["record_id"] for row in ordered},
+        "official_baseline_run": False,
+        "not_an_official_c0_run": True,
+        "purpose": "step_03b_real_smoke",
+        "c0_executed": False,
+        "model_loaded": True,
+        "synthetic": False,
+        "backend": "real",
+        "inference_remote_requests": 0,
+    })
+    exit_code = evaluate_directory(out)
+    accepted = _accept_evaluation(out, exit_code=exit_code, expected={
+        "dataset_content_sha256": prepared["content_sha256"],
+        "config_sha256": parsed_config["content_sha256"],
+        "run_id": run_id,
+    })
+    status["status"] = accepted["status"]
+    status["score_published"] = accepted["score_published"]
+    status["smoke_complete"] = accepted["smoke_complete"]
+    status["evaluation_reason"] = accepted.get("reason")
+    status["metrics_status"] = accepted.get("metrics_status")
+    status["primary_value"] = accepted.get("primary_value")
+    status["evaluator_exit_code"] = exit_code
     dump_json(out / "status.json", status)
-    return 0 if decision["smoke_complete"] else 2
+    return 0 if accepted["smoke_complete"] else 2
 
 
 def _restart_worker(slot: int, gpu: Mapping[str, str], clock: RunClock, workers: dict[int, dict[str, Any]]) -> bool:
@@ -1863,10 +2871,14 @@ def _worker_item(agent, tok, model, cache_path: Path, assign: Path, slot_dir: Pa
             output = self._inner.generate(**kwargs)
             try:
                 prompt = int(kwargs["input_ids"].shape[1])
-                new_tokens = int(output.shape[1]) - prompt
-                log({"stage": "model_generate_end", "prompt_tokens": prompt, "new_tokens": new_tokens})
+                log(generation_end_record(tok, output[0, prompt:], prompt))
             except Exception as exc:
-                log({"stage": "model_generate_end", "new_tokens": None, "exception_type": type(exc).__name__})
+                log({
+                    "stage": "model_generate_end",
+                    "new_tokens": None,
+                    "raw_assistant_text": None,
+                    "exception_type": type(exc).__name__,
+                })
             return output
 
         def __getattr__(self, name):
@@ -1954,19 +2966,7 @@ def _worker_item(agent, tok, model, cache_path: Path, assign: Path, slot_dir: Pa
     finally:
         predictor.predict_nmr_peaks = original_predict
         agent.make_messages = original_messages
-    completed_tokens = []
-    started_generate = 0
-    ended_generate = 0
-    if events.is_file():
-        for line in events.read_text(encoding="utf-8").splitlines():
-            event = json.loads(line)
-            if event.get("stage") == "model_generate_start":
-                started_generate += 1
-            elif event.get("stage") == "model_generate_end":
-                ended_generate += 1
-                if isinstance(event.get("new_tokens"), int):
-                    completed_tokens.append(event["new_tokens"])
-    tokens = sum(completed_tokens) if started_generate == ended_generate == len(completed_tokens) else None
+    evidence = recover_generation_evidence(events)
     unclassified = result.get("classified") is False
     _dump_atomic(slot_dir / f"result_{rank}.json", {
         "pair_id": envelope["pair_id"],
@@ -1976,13 +2976,14 @@ def _worker_item(agent, tok, model, cache_path: Path, assign: Path, slot_dir: Pa
         "classified": result.get("classified"),
         "fail_reason": result.get("fail_reason"),
         "raw_final_text": result.get("raw_final_text"),
+        "raw_assistant_texts": evidence["raw_assistant_texts"],
         "reconstructed_answer": result.get("reconstructed_answer"),
         "observed_task_sha256": result.get("observed_task_sha256"),
         "tool_execute_attempts": result.get("tool_execute_attempts"),
         "elapsed_seconds": result.get("elapsed_seconds"),
         "attempts": result.get("attempts"),
         "transcript": result.get("transcript"),
-        "tokens": tokens,
+        "tokens": evidence["tokens"],
         "network_requests": network_calls["count"],
         "integrity": network_calls["count"] > 0,
         "events_path": str(events),
